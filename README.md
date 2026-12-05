@@ -9,6 +9,8 @@ aren't in the source, and edited or truncated content.
 
 - [SPEC.md](SPEC.md): the format and its canonical form
 - [PRIMER.md](PRIMER.md): a short prompt snippet that helps models read it
+- [Documentation site](https://kshehadeh.github.io/cogitate/): a quick start and
+  detailed header reference ([site source and deployment guide](docs/README.md))
 - [examples/](examples/): sample documents, including
   [a ticket](examples/sources/ticket.md) and
   [its conversion](examples/converted/pay-318.cog.md), plus an
