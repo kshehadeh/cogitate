@@ -96,20 +96,31 @@ bun scripts/build.ts --target linux-x64,darwin-arm64    # just some platforms
 
 ## Releasing
 
-Release binaries are built by [.github/workflows/release.yml](.github/workflows/release.yml)
-for linux-x64, linux-arm64, linux-x64-musl, linux-arm64-musl, darwin-x64,
-darwin-arm64, and windows-x64.
+Releases come from version changes on `main`:
 
-1. Bump `version` in `package.json` and commit.
-2. Create and publish a GitHub release whose tag matches, for example `v0.2.0`.
-3. The workflow runs the checks, builds every archive, smoke-tests the binaries
-   on Linux (x64 and arm64), macOS arm64, Windows, and Alpine (musl), then
-   uploads the archives and `SHA256SUMS.txt` to the release.
+```sh
+bun run release            # asks which increment to use
+bun run release minor      # or: patch, major, 1.4.0, ...
+bun run release minor --dry-run   # show what would happen
+```
 
-The build fails if the tag doesn't match `package.json`. To rebuild an
-existing release, run the workflow manually ("Run workflow") with its tag.
+The release script ([release-it](https://github.com/release-it/release-it),
+configured in [.release-it.json](.release-it.json)) runs `bun run check`,
+bumps `version` in `package.json`, commits `Release vX.Y.Z`, and pushes. It
+requires a clean working tree on an up-to-date `main`, and it doesn't tag or
+build anything locally.
+
+The push starts [.github/workflows/release.yml](.github/workflows/release.yml).
+When `package.json` changes and no `vX.Y.Z` release exists yet, the workflow:
+
+1. runs the checks and builds every target (linux-x64, linux-arm64,
+   linux-x64-musl, linux-arm64-musl, darwin-x64, darwin-arm64, windows-x64),
+2. smoke-tests the binaries on Linux (x64 and arm64), macOS arm64, Windows, and
+   Alpine (musl),
+3. creates the `vX.Y.Z` tag and release, with generated notes, and attaches
+   the archives and `SHA256SUMS.txt`.
+
+If any step fails, no release is created. Fix the problem and push again, or
+run the workflow manually ("Run workflow"). A manual run rebuilds the current
+version and creates the release, or re-uploads its assets if it already exists.
 The Bun version is pinned in `.bun-version`.
-
-The tests drive a scripted ACP agent (`test/fixtures/fake-agent.ts`) through
-fixes after validation errors, invented quotes, fetched sources, permission
-requests, timeouts, and update mode.

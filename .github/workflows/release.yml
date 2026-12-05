@@ -1,28 +1,56 @@
-name: Release binaries
+name: Release
 
+# A push to main that changes the package.json version builds every platform target,
+# smoke-tests the binaries, then creates the v<version> release with the archives attached.
+# Running the workflow manually rebuilds the current version and re-uploads its assets.
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths: [package.json]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing release tag to build and upload (for example v0.2.0)
-        required: true
 
 permissions:
   contents: write
 
-env:
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build all targets
+  detect:
+    name: Detect version
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      exists: ${{ steps.version.outputs.exists }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$(jq -r .version package.json)"
+          if gh release view "$tag" >/dev/null 2>&1; then exists=true; else exists=false; fi
+          release=true
+          if [ "$exists" = true ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            release=false
+            echo "Release $tag already exists; nothing to do."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build all targets
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
@@ -39,8 +67,10 @@ jobs:
 
   smoke:
     name: Smoke test (${{ matrix.target }})
-    needs: build
+    needs: [detect, build]
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,8 +84,6 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v8
         with:
           name: release
@@ -66,7 +94,7 @@ jobs:
           if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
       - name: Extract
         run: |
-          name="cogitate-v${TAG#v}-${{ matrix.target }}"
+          name="cogitate-${TAG}-${{ matrix.target }}"
           case "${{ matrix.archive }}" in
             zip) pwsh -NoProfile -Command "Expand-Archive -Path 'release/${name}.zip' -DestinationPath ." ;;
             *) tar -xzf "release/${name}.tar.gz" ;;
@@ -79,25 +107,31 @@ jobs:
           test "$out" = "cogitate ${TAG#v}"
           "$BIN" lint examples/*.cog.md examples/converted/*.cog.md
           if "$BIN" lint examples/invalid/broken.cog.md; then echo "expected lint to fail"; exit 1; fi
-      - name: Run the musl binaries in Alpine
+      - name: Run the musl binary in Alpine
         if: matrix.target == 'linux-x64'
         run: |
-          name="cogitate-v${TAG#v}-linux-x64-musl"
+          name="cogitate-${TAG}-linux-x64-musl"
           tar -xzf "release/${name}.tar.gz"
           docker run --rm -v "$PWD:/w" -w /w alpine:3 sh -c \
             "apk add --no-cache libstdc++ libgcc >/dev/null && ./${name}/cogitate --version && ./${name}/cogitate lint examples/minimal.cog.md"
 
   publish:
-    name: Upload to release
-    needs: smoke
+    name: Publish release
+    needs: [detect, smoke]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: release
           path: release
-      - name: Upload assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" release/* --clobber
+      - name: Create the release, or refresh its assets
+        run: |
+          if [ "${{ needs.detect.outputs.exists }}" = true ]; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi
