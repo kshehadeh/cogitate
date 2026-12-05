@@ -71,7 +71,10 @@ async function run(cmd: string[], cwd = ROOT) {
 
 async function compile(target: string | null, outfile: string, extra: string[] = []) {
   const targetArgs = target ? [`--target=${target}`] : [];
-  await run([process.execPath, "build", ENTRY, "--compile", "--minify", ...targetArgs, ...extra, "--outfile", outfile]);
+  const releaseTarget = target?.replace(/^bun-/, "") ?? "";
+  await run([process.execPath, "build", ENTRY, "--compile", "--minify",
+    "--define", "COGITATE_COMPILED=true", "--define", `COGITATE_TARGET=${JSON.stringify(releaseTarget)}`,
+    ...targetArgs, ...extra, "--outfile", outfile]);
 }
 
 async function sha256(path: string): Promise<string> {

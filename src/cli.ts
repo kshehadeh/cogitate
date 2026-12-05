@@ -15,6 +15,7 @@ import {
 } from "./index";
 import type { Diagnostic } from "./types";
 import { VERSION } from "./version";
+import { update } from "./update";
 
 const DEFAULT_AGENT = "droid exec --output-format acp";
 const TICKET_KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/;
@@ -23,6 +24,8 @@ const USAGE = `cogitate - parse, lint, seal and convert Cogitate context documen
 
 Usage:
   cogitate --version                   Print the version
+  cogitate update [--check]            Install the latest GitHub release
+                                       (--check only reports availability)
   cogitate parse <file|-> [--pretty]   Print the canonical JSON form
   cogitate hash  <file|->              Print the canonical sha256
   cogitate lint  <file|->... [--source <file>] [--json] [--strict]
@@ -179,6 +182,13 @@ async function main(argv: string[]): Promise<number> {
   if (!cmd || cmd === "help" || cmd === "--help" || flags.has("--help")) {
     process.stdout.write(USAGE);
     return cmd ? 0 : 2;
+  }
+  if (cmd === "update") {
+    if (files.length || values.size || [...flags].some((flag) => flag !== "--check")) {
+      throw new UsageError("cogitate update only accepts --check");
+    }
+    await update({ check: flags.has("--check") });
+    return 0;
   }
   if (files.length === 0) throw new UsageError(`cogitate ${cmd}: missing file argument`);
 

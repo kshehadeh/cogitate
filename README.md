@@ -30,14 +30,23 @@ curl -fsSL https://raw.githubusercontent.com/kshehadeh/cogitate/main/install.sh 
 `COGITATE_VERSION` and `COGITATE_INSTALL_DIR` work too. On Windows, download
 the `windows-x64` zip from the [releases page](https://github.com/kshehadeh/cogitate/releases).
 
-**While the repository is private**, the script and the release assets need a
-GitHub token. The script uses `GITHUB_TOKEN` or `GH_TOKEN` if set, or your
-`gh` login otherwise. Fetching the script itself also needs the token:
+## Updating
 
 ```sh
-curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
-  https://raw.githubusercontent.com/kshehadeh/cogitate/main/install.sh | sh
+cogitate update --check   # report whether a newer stable GitHub release exists
+cogitate update           # download, verify, and replace the installed binary
 ```
+
+Self-update works for standalone macOS and Linux binaries, including musl
+builds. It verifies `SHA256SUMS.txt` and the downloaded binary's version before
+replacing the current executable in place. The install directory must be
+writable. Equal or older releases do not change the installation.
+
+Source checkouts can use `--check`, but should update with Git instead.
+On Windows, use `--check` and install the latest zip from the
+[releases page](https://github.com/kshehadeh/cogitate/releases) manually.
+Older binaries without the update command can rerun the install script.
+
 ## Usage
 
 ```sh
