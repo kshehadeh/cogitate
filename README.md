@@ -13,6 +13,31 @@ aren't in the source, and edited or truncated content.
   [a ticket](examples/sources/ticket.md) and
   [its conversion](examples/converted/pay-318.cog.md)
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kshehadeh/cogitate/main/install.sh | sh
+```
+
+The script installs the latest release for your platform (macOS or Linux, x64
+or arm64, glibc or musl) into `~/.local/bin`. It checks the download against
+the release's `SHA256SUMS.txt`. To choose the version or the install directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kshehadeh/cogitate/main/install.sh | sh -s -- --version v0.2.0 --dir /usr/local/bin
+```
+
+`COGITATE_VERSION` and `COGITATE_INSTALL_DIR` work too. On Windows, download
+the `windows-x64` zip from the [releases page](https://github.com/kshehadeh/cogitate/releases).
+
+**While the repository is private**, the script and the release assets need a
+GitHub token. The script uses `GITHUB_TOKEN` or `GH_TOKEN` if set, or your
+`gh` login otherwise. Fetching the script itself also needs the token:
+
+```sh
+curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+  https://raw.githubusercontent.com/kshehadeh/cogitate/main/install.sh | sh
+```
 ## Usage
 
 ```sh
