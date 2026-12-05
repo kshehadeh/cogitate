@@ -1,5 +1,6 @@
 export type Marker = "must" | "prefer" | "uncertain";
 export type Severity = "error" | "warning";
+export type SourceKind = "task-oriented" | "informational";
 
 export interface Diagnostic {
   severity: Severity;

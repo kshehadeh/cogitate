@@ -48,8 +48,11 @@ A document has, in order:
 | Section       | Purpose                                                  |
 |---------------|----------------------------------------------------------|
 | `goal`        | What the work is trying to achieve.                      |
+| `summary`     | A concise overview of informational material.           |
 | `context`     | Background, narrative, and history.                      |
 | `facts`       | Things that are true (or believed true) right now.       |
+| `relationships` | Connections between facts, linked with `[id]` references. |
+| `inconsistencies` | Apparent conflicts between facts, without choosing a winner. |
 | `constraints` | Rules the solution must or should follow.                |
 | `decisions`   | Choices already made, ideally citing their reasons.      |
 | `tasks`       | Work items, usually with checkboxes.                     |
@@ -58,6 +61,48 @@ A document has, in order:
 
 Custom sections must start with `x-` (for example `# x-glossary`). Other unknown
 names produce a lint warning but still parse.
+
+### 1.2 Source kind
+
+Converted documents record `kind: task-oriented` or `kind: informational` in
+front matter. Handwritten and older documents may omit it.
+
+Before conversion, the agent classifies the source's primary purpose using
+context clues from its actual content:
+
+- **Task-oriented**: asks for work, change, a deliverable, or a resolution.
+  Typical clues include an intended outcome, action requests, acceptance
+  criteria, deadlines, and blockers. The document includes `# goal`, followed
+  by whatever task-oriented sections the source supports.
+- **Informational**: explains, describes, reports, or documents a subject.
+  Typical clues include observations, definitions, evidence, background, and
+  connections between claims. The document begins with `# summary`, then
+  `# facts`, then `# relationships`, in that order, rather than inventing a
+  `# goal` or `# tasks`.
+
+Classification uses intent, not a filename, URL, ticket key, or isolated
+keywords. A reference manual saying "must" can be informational; a report of
+completed work is not necessarily a new task. For mixed sources, use
+task-oriented when requesting work is the primary purpose, otherwise
+informational. Updating a document reclassifies the current source rather than
+preserving an obsolete kind.
+
+Informational facts have IDs. Each relationship item references at least two
+distinct facts and describes their connection. Do not invent causation from
+correlation. Use `<< inferred` when the connection is inferred rather than
+stated by the source. If no relationships are supported, keep the section with
+the paragraph `No relationships supported by the source.`
+
+An optional `# inconsistencies` section follows relationships. Each item
+references at least two apparently conflicting facts, preserves both claims,
+and explains the apparent conflict. Use `?` for uncertainty and `<< inferred`
+for an inferred conflict. Keep dates, scope, attribution, and qualifiers: claims
+about different periods or scopes need not contradict each other. Do not
+manufacture inconsistencies, silently resolve them, or include an empty section.
+
+These section names and the optional metadata are additions to version 0.2;
+the canonical block shapes have not changed. Adding a kind or new sections to
+a document changes its content hash, as any content edit does.
 
 ## 2. Blocks
 
@@ -142,7 +187,7 @@ The check section holds `key: value` lines (a bullet prefix is allowed):
 |-------------|-----------------------------------------|--------------------------------------------|
 | `require`   | comma-separated section names           | Error if any listed section is missing.    |
 | `refs`      | `resolve` (default), `warn`, `ignore`   | How unresolved references are reported.    |
-| `grounding` | `optional` (default), `required`        | With `required`, every item in `facts`, `constraints`, `decisions`, `tasks`, and `open` needs at least one anchor (a quote or `inferred`). |
+| `grounding` | `optional` (default), `required`        | With `required`, every item in `summary`, `facts`, `relationships`, `inconsistencies`, `constraints`, `decisions`, `tasks`, and `open` needs at least one anchor (a quote or `inferred`). |
 | `sha256`    | 64 hex characters                       | Error if it differs from the canonical hash. |
 
 The check section is excluded from the canonical form and the hash, so adding or
@@ -242,6 +287,10 @@ Parse diagnostics (`P`) and lint diagnostics (`L`):
 | L013 | error    | `source-sha256` does not match the source            |
 | L014 | error    | An item has no anchor under `grounding: required`    |
 | L015 | warning  | Anchors or `source-sha256` present, but no source available to check them |
+| L016 | error    | Invalid `kind` metadata                              |
+| L017 | error    | Informational section order is invalid, or a goal/task section is present |
+| L018 | error    | An informational relationship or inconsistency item references fewer than two distinct facts |
+| L019 | error    | An informational fact item has no ID                  |
 
 The parser is tolerant. It always produces a document, even when it reports
 errors.

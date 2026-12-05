@@ -11,7 +11,9 @@ aren't in the source, and edited or truncated content.
 - [PRIMER.md](PRIMER.md): a short prompt snippet that helps models read it
 - [examples/](examples/): sample documents, including
   [a ticket](examples/sources/ticket.md) and
-  [its conversion](examples/converted/pay-318.cog.md)
+  [its conversion](examples/converted/pay-318.cog.md), plus an
+  [informational reference](examples/sources/cache-reference.md) and
+  [its fact relationships and inconsistencies](examples/converted/cache-reference.cog.md)
 
 ## Install
 
@@ -80,17 +82,36 @@ bun src/cli.ts convert ticket.md --update ticket.cog.md   # refresh, keeping ids
 How a conversion works:
 
 1. Cogitate starts the agent (by default `droid exec --output-format acp`) and
-   sends the format rules, the conversion rules, and the source. For a URL or
-   ticket key, the agent fetches the source and sends back the text it fetched.
-2. The reply is checked with the same linter, using `grounding: required`. Every
+   first asks it to classify the source using context clues from the content.
+   For a URL or ticket key, the agent fetches the source before classifying it.
+   Task-oriented sources request work and keep `# goal`. Informational sources
+   explain or report a subject and begin with `# summary`, `# facts`, and
+   `# relationships`. Mixed sources use their primary purpose, not isolated
+   keywords such as "must" or a ticket-shaped filename.
+2. Cogitate sends the classification, format rules, conversion rules, and exact
+   source to the agent. Informational facts get IDs; relationships reference
+   the connected facts. Optional `# inconsistencies` identifies apparent
+   conflicts between facts, preserving both claims and their qualifications.
+   Inferred connections or conflicts use `<< inferred`. No unsupported goals,
+   tasks, relationships, or inconsistencies should be invented.
+3. The reply is checked with the same linter, using `grounding: required`. Every
    item must quote the source (`<< "..."`) or be marked `<< inferred`, and every
-   quote must actually appear in the source.
-3. Any errors go back to the agent in the same session, up to `--max-attempts`
-   (default 3). If it still fails, cogitate writes the last attempt to
-   `<out>.rejected` and exits 1.
-4. On success, cogitate records `source`, `source-file`, `source-sha256`, and
-   `converted-by` in the front matter and seals the document. A source the agent
+   quote must actually appear in the source. Informational section order and
+   references to at least two facts per relationship or inconsistency are
+   validated too. A source with no supported relationships retains the section
+   with a short explanation rather than inventing a link.
+4. Any errors go back to the agent in the same session, up to `--max-attempts`
+   (default 3). Classification has the same separate retry limit and must
+   succeed before conversion starts. If conversion still fails, cogitate writes
+   the last attempt to `<out>.rejected` and exits 1. If classification fails,
+   no document is produced.
+5. On success, cogitate records `kind`, `source`, `source-file`, `source-sha256`,
+   and `converted-by` in the front matter and seals the document. A source the agent
    fetched is saved as `<name>.source.md` next to the output.
+
+`convert --update` classifies the current source again, so a task document can
+become informational (or vice versa) while preserving IDs that still apply.
+Older documents without `kind` remain supported.
 
 Afterwards, `cogitate lint out.cog.md` checks the anchors against `source-file`
 again. If the source changes, `L013` and `L012` show that the conversion is out
@@ -107,7 +128,8 @@ asking.
 that an item's wording, or its `!`, `~`, or `?` marker, is faithful to the
 quote. For sources the agent fetched, they also can't show that the saved copy
 matches the original. Review converted documents the way you would review any
-summary.
+summary. Source classification, relationship interpretation, and apparent
+inconsistency detection are agent judgments, not deterministic semantic checks.
 
 ## Library
 

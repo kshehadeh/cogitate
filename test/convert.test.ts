@@ -7,6 +7,7 @@ import {
   AgentTimeoutError,
   applyProvenance,
   canonicalize,
+  classificationPrompt,
   connectAgent,
   convert,
   decidePermission,
@@ -20,6 +21,7 @@ import {
   verify,
 } from "../src/index";
 import type { ItemBlock } from "../src/types";
+import type { SourceKind } from "../src/types";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const FAKE = join(ROOT, "test/fixtures/fake-agent.ts");
@@ -56,6 +58,28 @@ Move invoice generation out of the monolith.
 
 const BAD = GOOD.replace(`No schema changes before Q2. << "must not change the invoices schema before Q2"`, "No schema changes before [c9].");
 const INVENTED = GOOD.replace(`<< "would prefer Go"`, `<< "must ship by Friday"`);
+const INFO_SOURCE = `# Cache behavior reference
+The cache stores responses for 60 seconds.
+Requests within 60 seconds reuse the cached response.
+The overview says the cache stores responses for 120 seconds.
+This document describes existing behavior, not a request to change it.
+`;
+const INFO = `---
+cogitate: 0.2
+kind: informational
+scope: cache behavior
+---
+# summary
+The reference describes response caching, with conflicting lifetime claims.
+# facts
+- [f1] Responses are cached for 60 seconds. << "cache stores responses for 60 seconds"
+- [f2] Requests within 60 seconds reuse the cached response. << "Requests within 60 seconds reuse the cached response"
+- [f3] The overview reports a 120-second lifetime. << "overview says the cache stores responses for 120 seconds"
+# relationships
+- [r1] [f1] explains the reuse window in [f2]. << inferred
+# inconsistencies
+- ? [i1] [f1] and [f3] report different cache lifetimes; the source does not resolve this. << inferred
+`;
 const wrap = (doc: string) => `Here you go.\n<cogitate-document>\n${doc}\n</cogitate-document>`;
 
 let n = 0;
@@ -69,6 +93,9 @@ function fakeAgent(turns: unknown[]) {
     env: { FAKE_SCRIPT: scriptPath, FAKE_LOG: logPath },
     events: async () => JSON.parse(await Bun.file(logPath).text()) as any[],
   };
+}
+function fakeConverter(turns: unknown[], kind: SourceKind = "task-oriented", source = SOURCE) {
+  return fakeAgent([{ reply: `<cogitate-kind>${kind}</cogitate-kind>\n<cogitate-source>\n${source}</cogitate-source>` }, ...turns]);
 }
 const items = (src: string, i = 0) => parse(src).document.sections[i]!.blocks as ItemBlock[];
 const codes = (src: string, source?: string) => verify(src, { source }).diagnostics.map((d) => d.code);
@@ -122,9 +149,51 @@ describe("grounding lint", () => {
   test("source hash ignores line endings and BOM", () => {
     expect(hashSource("\uFEFFa\r\nb")).toBe(hashSource("a\nb"));
   });
+
+  test("informational sections are known and preserve fact references", () => {
+    expect(verify(INFO, { source: INFO_SOURCE }).diagnostics).toEqual([]);
+    const doc = parse(INFO).document;
+    expect(doc.sections.map((s) => s.name)).toEqual(["summary", "facts", "relationships", "inconsistencies"]);
+    expect((doc.sections[3]!.blocks[0] as ItemBlock).refs).toEqual(["f1", "f3"]);
+    expect((doc.sections[3]!.blocks[0] as ItemBlock).marker).toBe("uncertain");
+  });
+
+  test("relationship and inconsistency items require grounding and two actual facts", () => {
+    const check = "\n# check\ngrounding: required\n";
+    const ungrounded = INFO.replace(/\s*<< inferred/g, "");
+    expect(codes(ungrounded + check, INFO_SOURCE)).toEqual(["L014", "L014"]);
+    expect(codes(INFO.replace("[f1] explains", "[r1] explains"), INFO_SOURCE)).toContain("L018");
+    expect(codes(INFO.replace("[f1] and [f3]", "[f1] and [r1]"), INFO_SOURCE)).toContain("L018");
+    expect(codes(INFO.replace("[f1] and [f3]", "[f1] and [f1]"), INFO_SOURCE)).toContain("L018");
+    expect(codes(INFO.replace("- [f1] Responses", "- Responses"), INFO_SOURCE)).toContain("L019");
+  });
+
+  test("informational kind validates the ordered structure and rejects invented tasks or goals", () => {
+    expect(codes(INFO.replace("# summary", "# goal"), INFO_SOURCE)).toContain("L017");
+    expect(codes(INFO.replace("# summary", "# relationships").replace("# relationships\n- [r1]", "# summary\n- [r1]"), INFO_SOURCE)).toContain("L017");
+    expect(codes(INFO + "\n# tasks\n- [ ] Change the cache. << inferred\n", INFO_SOURCE)).toContain("L017");
+    expect(codes(INFO.replace("kind: informational", "kind: other"), INFO_SOURCE)).toContain("L016");
+  });
+
+  test("summary items are grounded and apparent conflicts do not affect older documents", () => {
+    const summaryItem = INFO.replace("The reference describes response caching, with conflicting lifetime claims.", "- Cache behavior reference.");
+    expect(codes(summaryItem + "\n# check\ngrounding: required\n", INFO_SOURCE)).toContain("L014");
+    expect(verify(GOOD, { source: SOURCE }).diagnostics).toEqual([]);
+  });
 });
 
 describe("conversion helpers", () => {
+  test("classification uses whole-source intent before conversion, including fetched content", () => {
+    const prompt = classificationPrompt({ mode: "text", label: "BILL-42", text: INFO_SOURCE });
+    expect(prompt).toContain("before converting or summarizing");
+    expect(prompt).toContain("not its filename, URL, ticket key, or isolated words");
+    expect(prompt).toContain('reference manual saying "must"');
+    expect(prompt).toContain("For mixed sources");
+    expect(prompt).toContain(INFO_SOURCE.trim());
+    const fetched = classificationPrompt({ mode: "fetch", reference: "https://example.com" });
+    expect(fetched).toContain("Classify the actual retrieved content");
+    expect(fetched).toContain("<cogitate-source>");
+  });
   test("extractTag takes the last block and unwraps a code fence", () => {
     expect(extractTag("<t>one</t> then <t>\n```markdown\ntwo\n```\n</t>", "t")).toBe("two");
     expect(extractTag("no tags", "t")).toBeNull();
@@ -140,6 +209,7 @@ describe("conversion helpers", () => {
     const { document } = parse(out);
     expect(document.meta).toEqual({
       cogitate: "0.2",
+      kind: "task-oriented",
       scope: "s",
       source: "ticket.md",
       "source-file": "ticket.md",
@@ -203,7 +273,7 @@ describe("convert", () => {
   const provenance = { source: "ticket.md", sourceFile: "ticket.md" };
 
   test("repairs a failing document after feedback", async () => {
-    const fake = fakeAgent([{ reply: wrap(BAD) }, { reply: wrap(GOOD) }]);
+    const fake = fakeConverter([{ reply: wrap(BAD) }, { reply: wrap(GOOD) }]);
     const session = await connectAgent({ command: fake.command, env: fake.env });
     const result = await convert({ session, source: { mode: "text", label: "ticket.md", text: SOURCE }, provenance });
     await session.close();
@@ -212,13 +282,14 @@ describe("convert", () => {
     expect(verify(result.document!, { source: SOURCE }).diagnostics).toEqual([]);
     const prompts = (await fake.events()).filter((e) => e.type === "prompt").map((e) => e.text as string);
     expect(prompts[0]).toContain("Invoices are generated nightly");
-    expect(prompts[1]).toContain("L002: unresolved reference [c9]");
-    expect(prompts[1]).toContain("L014");
+    expect(prompts[1]).toContain("The source has been classified as task-oriented");
+    expect(prompts[2]).toContain("L002: unresolved reference [c9]");
+    expect(prompts[2]).toContain("L014");
     expect(parse(result.document!).document.meta["converted-by"]).toBe("fake-agent 1.0.0");
   });
 
   test("gives up after max attempts when an anchor is invented", async () => {
-    const fake = fakeAgent([{ reply: wrap(INVENTED) }]);
+    const fake = fakeConverter([{ reply: wrap(INVENTED) }]);
     const session = await connectAgent({ command: fake.command, env: fake.env });
     const result = await convert({ session, source: { mode: "text", label: "t", text: SOURCE }, provenance, maxAttempts: 2 });
     await session.close();
@@ -229,24 +300,133 @@ describe("convert", () => {
   });
 
   test("a reply without the document tag is reported back", async () => {
-    const fake = fakeAgent([{ reply: "I could not do it." }, { reply: wrap(GOOD) }]);
+    const fake = fakeConverter([{ reply: "I could not do it." }, { reply: wrap(GOOD) }]);
     const session = await connectAgent({ command: fake.command, env: fake.env });
     const result = await convert({ session, source: { mode: "text", label: "t", text: SOURCE }, provenance });
     await session.close();
     expect(result.ok).toBe(true);
     const prompts = (await fake.events()).filter((e) => e.type === "prompt");
-    expect(prompts[1].text).toContain("did not contain a <cogitate-document> block");
+    expect(prompts[2].text).toContain("did not contain a <cogitate-document> block");
   });
 
   test("update mode reports id changes", async () => {
     const updated = GOOD.replace(/- ~ \[c2\].*\n/, "");
-    const fake = fakeAgent([{ reply: wrap(updated) }]);
+    const fake = fakeConverter([{ reply: wrap(updated) }]);
     const session = await connectAgent({ command: fake.command, env: fake.env });
     const result = await convert({ session, source: { mode: "text", label: "t", text: SOURCE }, provenance, existing: GOOD });
     await session.close();
     expect(result.idChanges).toEqual({ added: [], removed: ["c2"] });
     const prompts = (await fake.events()).filter((e) => e.type === "prompt");
-    expect(prompts[0].text).toContain("<existing-document>");
+    expect(prompts[1].text).toContain("<existing-document>");
+  });
+
+  test("classifies before informational conversion and seals the matching requirements", async () => {
+    const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "reference.md", text: INFO_SOURCE }, provenance });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(result.attempts).toBe(1);
+    expect(verify(result.document!, { source: INFO_SOURCE }).diagnostics).toEqual([]);
+    const doc = parse(result.document!).document;
+    expect(doc.meta.kind).toBe("informational");
+    expect(doc.check!.entries.find((e) => e.key === "require")!.value).toBe("summary, facts, relationships");
+    expect(doc.sections.some((s) => s.name === "goal")).toBe(false);
+    const prompts = (await fake.events()).filter((e) => e.type === "prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].text).toContain("Do not produce a Cogitate document yet");
+    expect(prompts[1].text).toContain("The source has been classified as informational");
+    expect(prompts[1].text).toContain("Never manufacture inconsistencies");
+  });
+
+  test("missing informational sections are repaired without changing classification", async () => {
+    const fake = fakeConverter([{ reply: wrap(INFO.replace(/# relationships\n.*\n/, "")) }, { reply: wrap(INFO) }], "informational", INFO_SOURCE);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: INFO_SOURCE }, provenance });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(result.attempts).toBe(2);
+    const prompts = (await fake.events()).filter((e) => e.type === "prompt");
+    expect(prompts[2].text).toContain('required section "relationships" is missing');
+    expect(parse(result.document!).document.meta.kind).toBe("informational");
+  });
+
+  test("a task-shaped reply cannot override an informational classification", async () => {
+    const fake = fakeConverter([{ reply: wrap(GOOD) }], "informational", SOURCE);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: SOURCE }, provenance, maxAttempts: 1 });
+    await session.close();
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("L017");
+    expect(parse(result.document!).document.meta.kind).toBe("informational");
+  });
+
+  test("informational sources without supported relationships do not invent them or inconsistencies", async () => {
+    const single = INFO_SOURCE.split("\n")[1]!;
+    const doc = `---\ncogitate: 0.2\n---\n# summary\nThe cache stores responses.\n# facts\n- [f1] Responses are cached for 60 seconds. << "cache stores responses for 60 seconds"\n# relationships\nNo relationships supported by the source.\n`;
+    const fake = fakeConverter([{ reply: wrap(doc) }], "informational", single);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: single }, provenance });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(verify(result.document!, { source: single }).diagnostics).toEqual([]);
+    expect(parse(result.document!).document.sections.map((s) => s.name)).toEqual(["summary", "facts", "relationships"]);
+  });
+
+  test("update reclassifies the current source and preserves still-valid fact ids", async () => {
+    const existing = INFO.replace("kind: informational", "kind: task-oriented").replace("# summary", "# goal");
+    const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: INFO_SOURCE }, provenance, existing });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(result.idChanges).toEqual({ added: [], removed: [] });
+    expect(parse(result.document!).document.meta.kind).toBe("informational");
+    const prompts = (await fake.events()).filter((e) => e.type === "prompt");
+    expect(prompts[1].text).toContain("classification takes precedence");
+  });
+
+  test("classification failures are retried before any conversion", async () => {
+    const fake = fakeAgent([{ reply: "It is a reference." }, { reply: "<cogitate-kind>informational</cogitate-kind>" }, { reply: wrap(INFO) }]);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: INFO_SOURCE }, provenance });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(result.attempts).toBe(1);
+    const prompts = (await fake.events()).filter((e) => e.type === "prompt");
+    expect(prompts[1].text).toContain("Fix these problems");
+    expect(prompts[1].text).toContain("Do not produce a Cogitate document yet");
+    expect(prompts[2].text).toContain("The source has been classified as informational");
+  });
+
+  test("exhausted classification failures return no document", async () => {
+    const fake = fakeAgent([{ reply: "<cogitate-kind>mixed</cogitate-kind>" }]);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "text", label: "ref", text: INFO_SOURCE }, provenance, maxAttempts: 2 });
+    await session.close();
+    expect(result.ok).toBe(false);
+    expect(result.document).toBeNull();
+    expect(result.attempts).toBe(2);
+    expect(result.problems[0]).toContain("<cogitate-kind>");
+    expect((await fake.events()).filter((e) => e.type === "prompt")).toHaveLength(2);
+  });
+
+  test("fetched content must be present before classification can proceed", async () => {
+    const fake = fakeAgent([
+      { reply: "<cogitate-kind>informational</cogitate-kind>" },
+      { reply: `<cogitate-kind>informational</cogitate-kind><cogitate-source>${INFO_SOURCE}</cogitate-source>` },
+      { reply: `<cogitate-source>replacement source</cogitate-source>${wrap(INFO)}` },
+    ]);
+    const session = await connectAgent({ command: fake.command, env: fake.env });
+    const result = await convert({ session, source: { mode: "fetch", reference: "https://example.com" }, provenance });
+    await session.close();
+    expect(result.ok).toBe(true);
+    expect(result.sourceText).toBe(INFO_SOURCE.trimEnd());
+    expect(verify(result.document!, { source: result.sourceText }).diagnostics).toEqual([]);
+    const prompts = (await fake.events()).filter((e) => e.type === "prompt");
+    expect(prompts[1].text).toContain("before classifying it");
+    expect(prompts[2].text).toContain(INFO_SOURCE.trim());
+    expect(prompts[2].text).not.toContain("First retrieve");
   });
 });
 
@@ -260,7 +440,7 @@ describe("convert CLI", () => {
   test("converts a local file and the output lints clean against it", async () => {
     const dir = mkdtempSync(join(tmp, "local-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
-    const fake = fakeAgent([{ reply: wrap(GOOD) }]);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
     const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("ticket.cog.md: converted in 1 attempt(s)");
@@ -275,7 +455,7 @@ describe("convert CLI", () => {
 
   test("agent-fetched sources are saved as a snapshot", async () => {
     const dir = mkdtempSync(join(tmp, "fetch-"));
-    const fake = fakeAgent([{ reply: `<cogitate-source>\n${SOURCE}</cogitate-source>\n${wrap(GOOD)}` }]);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
     const r = await cli(["convert", "BILL-42", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     const doc = await Bun.file(join(dir, "BILL-42.cog.md")).text();
@@ -287,9 +467,33 @@ describe("convert CLI", () => {
     expect(prompts[0].text).toContain(`retrieve "BILL-42"`);
   });
 
+  test("informational file conversion uses summary, facts, relationships, and optional conflicts", async () => {
+    const dir = mkdtempSync(join(tmp, "informational-"));
+    await Bun.write(join(dir, "reference.md"), INFO_SOURCE);
+    const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
+    const r = await cli(["convert", "reference.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain("source kind: informational");
+    const doc = parse(await Bun.file(join(dir, "reference.cog.md")).text()).document;
+    expect(doc.meta.kind).toBe("informational");
+    expect(doc.sections.map((s) => s.name)).toEqual(["summary", "facts", "relationships", "inconsistencies"]);
+    const lint = await cli(["lint", "reference.cog.md"], {}, dir);
+    expect([lint.code, lint.stdout.trim()]).toEqual([0, "reference.cog.md: ok"]);
+  });
+
+  test("informational URL conversion classifies fetched text and saves the classified snapshot", async () => {
+    const dir = mkdtempSync(join(tmp, "info-fetch-"));
+    const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
+    const r = await cli(["convert", "https://example.com/reference", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(await Bun.file(join(dir, "example.com-reference.source.md")).text()).toBe(INFO_SOURCE.trimEnd());
+    expect(parse(await Bun.file(join(dir, "example.com-reference.cog.md")).text()).document.meta.kind).toBe("informational");
+    expect((await cli(["lint", "example.com-reference.cog.md"], {}, dir)).code).toBe(0);
+  });
+
   test("snapshot names keep dots in derived output names", async () => {
     const dir = mkdtempSync(join(tmp, "url-"));
-    const fake = fakeAgent([{ reply: `<cogitate-source>\n${SOURCE}</cogitate-source>\n${wrap(GOOD)}` }]);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
     const r = await cli(["convert", "https://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(await Bun.file(join(dir, "example.com-t.md.cog.md")).exists()).toBe(true);
@@ -299,7 +503,7 @@ describe("convert CLI", () => {
   test("failed conversions exit 1 and keep the last attempt", async () => {
     const dir = mkdtempSync(join(tmp, "fail-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
-    const fake = fakeAgent([{ reply: wrap(INVENTED) }]);
+    const fake = fakeConverter([{ reply: wrap(INVENTED) }]);
     const r = await cli(["convert", "ticket.md", "--max-attempts", "2", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("conversion failed after 2 attempt(s)");

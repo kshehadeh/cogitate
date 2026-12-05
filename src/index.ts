@@ -14,4 +14,4 @@ export {
   type PermissionPolicy,
 } from "./acp/client";
 export { convert, applyProvenance, diffIds, type ConvertOptions, type ConvertResult, type Provenance } from "./convert/convert";
-export { extractTag, initialPrompt, repairPrompt, type PromptSource } from "./convert/instructions";
+export { classificationPrompt, extractTag, initialPrompt, repairPrompt, type PromptSource } from "./convert/instructions";

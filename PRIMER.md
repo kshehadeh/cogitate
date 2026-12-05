@@ -9,9 +9,16 @@ documents can be read without it, but it makes interpretation more consistent.
 
 The context below uses the Cogitate format (Markdown with conventions):
 
-- `# goal`, `# context`, `# facts`, `# constraints`, `# decisions`, `# tasks`,
+- `# goal`, `# summary`, `# context`, `# facts`, `# relationships`,
+  `# inconsistencies`, `# constraints`, `# decisions`, `# tasks`,
   `# open`, and `# notes` sections group information by type. `# x-...`
   sections are custom.
+- `kind: task-oriented` describes work to achieve a `# goal`.
+  `kind: informational` begins with `# summary`, `# facts`, and
+  `# relationships`, without inventing work to do. Relationships link fact IDs.
+  Optional `# inconsistencies` links facts that appear contrary: preserve both
+  claims and their qualifiers, and do not assume the conflict is resolved.
+  Older or handwritten documents may omit `kind`.
 - Item markers: `!` = hard requirement (never violate), `~` = preference
   (follow unless there is a good reason not to), `?` = unconfirmed (do not treat
   as fact; flag it if your answer depends on it). No marker = plain statement.

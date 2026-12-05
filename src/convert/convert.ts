@@ -3,23 +3,25 @@ import { hashSource } from "../canonical";
 import { verify } from "../lint";
 import { normalizeInput, normalizeText, parse } from "../parse";
 import { seal } from "../seal";
-import type { Block, Diagnostic } from "../types";
-import { extractTag, initialPrompt, repairPrompt, TAGS, type PromptSource } from "./instructions";
+import type { Block, Diagnostic, SourceKind } from "../types";
+import { classificationPrompt, extractTag, initialPrompt, repairPrompt, TAGS, type PromptSource } from "./instructions";
 
 export interface Provenance {
   source: string;
   sourceFile: string | null;
   sourceSha256: string;
   convertedBy: string;
+  kind?: SourceKind;
 }
 
-const OWNED_META = ["cogitate", "source", "source-file", "source-sha256", "converted-by"];
+const OWNED_META = ["cogitate", "kind", "source", "source-file", "source-sha256", "converted-by"];
 
 /** Rewrites front matter with provenance and replaces any check section with the conversion's own. */
 export function applyProvenance(docText: string, p: Provenance): string {
   const src = normalizeInput(docText).trim() + "\n";
   const lines = src.split("\n");
   const { document } = parse(src);
+  const kind = p.kind ?? (document.meta.kind === "informational" ? "informational" : "task-oriented");
   if (document.check) lines.splice(document.check.line - 1, document.check.endLine - document.check.line + 1);
 
   const meta: [string, string][] = [];
@@ -37,6 +39,7 @@ export function applyProvenance(docText: string, p: Provenance): string {
   }
   const front: [string, string][] = [
     ["cogitate", "0.2"],
+    ["kind", kind],
     ...meta,
     ["source", normalizeText(p.source)],
     ...(p.sourceFile ? ([["source-file", p.sourceFile]] as [string, string][]) : []),
@@ -51,7 +54,7 @@ export function applyProvenance(docText: string, p: Provenance): string {
     body.join("\n").trim(),
     "",
     "# check",
-    "require: goal",
+    kind === "informational" ? "require: summary, facts, relationships" : "require: goal",
     "grounding: required",
     "",
   ].join("\n");
@@ -108,18 +111,42 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const maxAttempts = Math.max(1, opts.maxAttempts ?? 3);
   let sourceText = opts.source.mode === "text" ? opts.source.text : null;
 
+  log(`classifying ${opts.provenance.source} with ${opts.session.agentName}`);
+  let kind: SourceKind | null = null;
+  let classification = await opts.session.prompt(classificationPrompt(opts.source));
+  for (let attempt = 1; ; attempt++) {
+    if (opts.source.mode === "fetch") {
+      const fetched = extractTag(classification, TAGS.source);
+      if (fetched?.trim()) sourceText = fetched;
+    }
+    const classified = extractTag(classification, TAGS.kind)?.trim();
+    const problems: string[] = [];
+    if (classified !== "informational" && classified !== "task-oriented") {
+      problems.push(`Reply with <${TAGS.kind}>informational</${TAGS.kind}> or <${TAGS.kind}>task-oriented</${TAGS.kind}>.`);
+    }
+    if (sourceText === null) problems.push(`Return the retrieved source text in a <${TAGS.source}> block before classifying it.`);
+    if (problems.length === 0) {
+      kind = classified as SourceKind;
+      break;
+    }
+    if (attempt >= maxAttempts) {
+      return { ok: false, document: null, hash: null, sourceText, attempts: attempt, diagnostics: [], problems, idChanges: null };
+    }
+    const source: PromptSource = sourceText === null ? opts.source : {
+      mode: "text", label: opts.provenance.source, text: sourceText,
+    };
+    classification = await opts.session.prompt(classificationPrompt(source) + "\n\nFix these problems:\n" + problems.join("\n"));
+  }
+  log(`source kind: ${kind}`);
   log(`attempt 1: asking ${opts.session.agentName} to convert ${opts.provenance.source}`);
-  let reply = await opts.session.prompt(initialPrompt(opts.source, opts.existing));
+  const source: PromptSource = { mode: "text", label: opts.provenance.source, text: sourceText! };
+  let reply = await opts.session.prompt(initialPrompt(source, opts.existing, kind));
 
   for (let attempt = 1; ; attempt++) {
     const problems: string[] = [];
     let diagnostics: Diagnostic[] = [];
     let candidate: string | null = null;
 
-    if (opts.source.mode === "fetch") {
-      const fetched = extractTag(reply, TAGS.source);
-      if (fetched?.trim()) sourceText = fetched;
-    }
     const body = extractTag(reply, TAGS.document);
     if (body === null || !body.trim()) problems.push(`The reply did not contain a <${TAGS.document}> block.`);
     if (sourceText === null) problems.push(`The reply did not contain the retrieved source text in a <${TAGS.source}> block.`);
@@ -129,6 +156,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         ...opts.provenance,
         sourceSha256: hashSource(sourceText),
         convertedBy: opts.session.agentName,
+        kind,
       });
       const result = verify(candidate, { source: sourceText });
       diagnostics = result.diagnostics;

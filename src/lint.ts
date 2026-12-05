@@ -4,15 +4,18 @@ import type { Block, CogDocument, Diagnostic, ItemBlock } from "./types";
 
 export const KNOWN_SECTIONS = new Set([
   "goal",
+  "summary",
   "context",
   "facts",
+  "relationships",
+  "inconsistencies",
   "constraints",
   "decisions",
   "tasks",
   "open",
   "notes",
 ]);
-export const GROUNDED_SECTIONS = new Set(["facts", "constraints", "decisions", "tasks", "open"]);
+export const GROUNDED_SECTIONS = new Set(["summary", "facts", "relationships", "inconsistencies", "constraints", "decisions", "tasks", "open"]);
 export const SUPPORTED_VERSION = "0.2";
 const KNOWN_CHECK_KEYS = new Set(["require", "refs", "sha256", "grounding"]);
 
@@ -69,6 +72,35 @@ export function lint(doc: CogDocument, options: LintOptions = {}): Diagnostic[] 
     if (first !== undefined) warn("L009", `section "${s.name}" repeats (first on line ${first})`, s.line);
     else seen.set(s.name, s.line);
     if (s.blocks.length === 0) warn("L007", `section "${s.name}" is empty`, s.line);
+  }
+
+  const kind = doc.meta.kind;
+  if (kind !== undefined && kind !== "informational" && kind !== "task-oriented") {
+    error("L016", `kind must be informational or task-oriented (got "${kind}")`, 1);
+  }
+  if (kind === "informational") {
+    const expected = ["summary", "facts", "relationships"];
+    if (expected.some((name, i) => doc.sections[i]?.name !== name)) {
+      error("L017", "informational documents must begin with summary, facts, relationships, in that order", 1);
+    }
+    for (const s of doc.sections) {
+      if (s.name === "goal" || s.name === "tasks") error("L017", `informational documents must not contain "${s.name}"`, s.line);
+      if (s.name === "facts") {
+        for (const item of walkItems(s.blocks)) {
+          if (!item.id) error("L019", "informational facts must have ids so relationships can refer to them", item.line);
+        }
+      }
+    }
+    const facts = new Set(doc.sections.filter((s) => s.name === "facts")
+      .flatMap((s) => [...walkItems(s.blocks)]).map((item) => item.id).filter((id) => id !== null));
+    for (const s of doc.sections) {
+      if (s.name !== "relationships" && s.name !== "inconsistencies") continue;
+      for (const item of walkItems(s.blocks)) {
+        if (item.refs.filter((ref) => facts.has(ref)).length < 2) {
+          error("L018", `${s.name} items must reference at least two distinct facts`, item.line);
+        }
+      }
+    }
   }
 
   const check = new Map<string, { value: string; line: number }>();
