@@ -131,6 +131,14 @@ matches the original. Review converted documents the way you would review any
 summary. Source classification, relationship interpretation, and apparent
 inconsistency detection are agent judgments, not deterministic semantic checks.
 
+**Progress.** Conversion milestones, tool activity and completion/failure, and
+active agent plan steps appear on stderr. Repeated tool statuses and plan steps
+are suppressed. During quiet turns, an elapsed-time update appears every 10
+seconds. This indicates activity, not a percentage complete or ETA. Generated
+text, reasoning, and tool inputs/results stay hidden. `--verbose` additionally
+logs initial tool calls and permission decisions. Tool and plan updates depend
+on what the agent emits.
+
 ## Library
 
 ```ts
@@ -138,6 +146,14 @@ import { parse, verify, canonicalize, hashDocument, seal, connectAgent, convert 
 
 const { ok, diagnostics, document } = verify(source, { source: originalText });
 ```
+
+`connectAgent({ command, onProgress })` accepts a synchronous progress callback.
+Its exported `AgentProgress` union includes `turn_started`, `turn_finished`,
+`tool` (ID, title, kind, merged status), and `plan` (content/status entries).
+Tool updates retain earlier fields when omitted and suppress unchanged
+metadata. Turn completion is reported even when the prompt fails or times out;
+it does not imply success. The callback receives no message text, reasoning,
+or raw tool payloads. Keep it fast and do not throw.
 
 ## Development
 

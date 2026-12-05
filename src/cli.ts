@@ -16,6 +16,7 @@ import {
 import type { Diagnostic } from "./types";
 import { VERSION } from "./version";
 import { update } from "./update";
+import { ProgressReporter } from "./progress";
 
 const DEFAULT_AGENT = "droid exec --output-format acp";
 const TICKET_KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/;
@@ -126,12 +127,14 @@ async function runConvert(input: string, flags: Set<string>, values: Map<string,
   const verbose = flags.has("--verbose");
   const log = (line: string) => process.stderr.write(`cogitate: ${line}\n`);
   const command = splitCommand(values.get("--agent") ?? process.env.COGITATE_AGENT ?? DEFAULT_AGENT);
+  const progress = new ProgressReporter(log);
 
   const session = await connectAgent({
     command,
     policy: flags.has("--allow-all") ? "allow-all" : "read-only",
     timeoutMs: timeoutSec * 1000,
     log: verbose ? log : undefined,
+    onProgress: (event) => progress.handle(event),
   });
   let result;
   try {
@@ -144,6 +147,7 @@ async function runConvert(input: string, flags: Set<string>, values: Map<string,
       log,
     });
   } finally {
+    progress.close();
     await session.close();
   }
 

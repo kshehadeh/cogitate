@@ -19,6 +19,7 @@ import {
   splitAnchors,
   splitCommand,
   verify,
+  type AgentProgress,
 } from "../src/index";
 import type { ItemBlock } from "../src/types";
 import type { SourceKind } from "../src/types";
@@ -241,6 +242,70 @@ describe("conversion helpers", () => {
 });
 
 describe("ACP client with a fake agent", () => {
+  test("streams selected progress, merges partial tools, and excludes payloads", async () => {
+    const fake = fakeAgent([{ updates: [
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden thought" } },
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hidden user" } },
+      { sessionUpdate: "tool_call", toolCallId: "a", title: "Fetch source", kind: "fetch", rawInput: "hidden input" },
+      { sessionUpdate: "tool_call", toolCallId: "b", title: "Search source", kind: "search", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", title: null, kind: null, status: null, rawOutput: "hidden result" },
+      { sessionUpdate: "tool_call_update", toolCallId: "b", status: "failed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed" },
+      { sessionUpdate: "plan", entries: [{ content: "Convert source", priority: "high", status: "in_progress", _meta: { secret: "hidden metadata" } }] },
+    ], delayMs: 150, reply: "document text" }, { reply: "next turn", updates: [
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "in_progress" },
+    ] }]);
+    const progress: AgentProgress[] = [];
+    let firstTool: () => void = () => {};
+    const seenTool = new Promise<void>((resolve) => { firstTool = resolve; });
+    const session = await connectAgent({ ...fake, onProgress: (event) => {
+      progress.push(event);
+      if (event.type === "tool") firstTool();
+    } });
+    try {
+      let finished = false;
+      const reply = session.prompt("x").then((text) => { finished = true; return text; });
+      await seenTool;
+      expect(finished).toBe(false);
+      expect(await reply).toBe("document text");
+      expect(progress).toEqual([
+        { type: "turn_started" },
+        { type: "tool", toolCallId: "a", title: "Fetch source", kind: "fetch", status: "pending" },
+        { type: "tool", toolCallId: "b", title: "Search source", kind: "search", status: "in_progress" },
+        { type: "tool", toolCallId: "a", title: "Fetch source", kind: "fetch", status: "in_progress" },
+        { type: "tool", toolCallId: "b", title: "Search source", kind: "search", status: "failed" },
+        { type: "tool", toolCallId: "a", title: "Fetch source", kind: "fetch", status: "completed" },
+        { type: "tool", toolCallId: "c", title: "Agent tool", kind: "other", status: "completed" },
+        { type: "plan", entries: [{ content: "Convert source", status: "in_progress" }] },
+        { type: "turn_finished" },
+      ]);
+      expect(await session.prompt("y")).toBe("next turn");
+      expect(progress.slice(-3)).toEqual([
+        { type: "turn_started" },
+        { type: "tool", toolCallId: "a", title: "Agent tool", kind: "other", status: "in_progress" },
+        { type: "turn_finished" },
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("reports turn finished on refusal and process failure", async () => {
+    for (const turn of [{ stopReason: "refusal" }, { exitCode: 4 }]) {
+      const fake = fakeAgent([turn]);
+      const progress: AgentProgress[] = [];
+      const session = await connectAgent({ ...fake, onProgress: (event) => progress.push(event) });
+      try {
+        await expect(session.prompt("x")).rejects.toBeInstanceOf(AgentError);
+        expect(progress).toEqual([{ type: "turn_started" }, { type: "turn_finished" }]);
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
   test("permission requests follow the policy", async () => {
     const fake = fakeAgent([
       { permission: { kind: "read", title: "Read ticket" }, reply: "one" },
@@ -257,10 +322,12 @@ describe("ACP client with a fake agent", () => {
 
   test("a turn that exceeds the timeout is cancelled", async () => {
     const fake = fakeAgent([{ hang: true }]);
-    const session = await connectAgent({ command: fake.command, env: fake.env, timeoutMs: 300 });
+    const progress: AgentProgress[] = [];
+    const session = await connectAgent({ command: fake.command, env: fake.env, timeoutMs: 300, onProgress: (event) => progress.push(event) });
     await expect(session.prompt("x")).rejects.toBeInstanceOf(AgentTimeoutError);
     await session.close();
     expect((await fake.events()).some((e) => e.type === "cancel")).toBe(true);
+    expect(progress).toEqual([{ type: "turn_started" }, { type: "turn_finished" }]);
   });
 
   test("an agent that exits is reported with its exit code", async () => {
@@ -451,6 +518,53 @@ describe("convert CLI", () => {
     expect(stale.code).toBe(1);
     expect(stale.stdout).toContain("L012");
     expect(stale.stdout).toContain("L013");
+  });
+
+  test("shows filtered tool and plan progress on stderr without verbose", async () => {
+    const dir = mkdtempSync(join(tmp, "progress-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD), updates: [
+      { sessionUpdate: "tool_call", toolCallId: "a", title: "Read source", kind: "read", status: "pending", rawInput: "hidden input" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "hidden result" },
+      { sessionUpdate: "plan", entries: [{ content: "Generate document", priority: "high", status: "in_progress" }] },
+      { sessionUpdate: "plan", entries: [{ content: "Generate document", priority: "high", status: "in_progress" }] },
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden thought" } },
+    ] }]);
+    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(r.stderr.match(/Read source: working/g)).toHaveLength(1);
+    expect(r.stderr).toContain("Read source: completed");
+    expect(r.stderr.match(/agent plan: Generate document/g)).toHaveLength(1);
+    expect(r.stderr).toContain("validating document");
+    expect(r.stderr).not.toContain("hidden");
+    expect(r.stderr).not.toContain("<cogitate-document>");
+    expect(r.stderr).not.toContain("tool:");
+    expect(r.stdout).not.toContain("Read source");
+  });
+
+  test("quiet CLI turns show elapsed progress and stop after completion", async () => {
+    const dir = mkdtempSync(join(tmp, "quiet-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD), delayMs: 10_200 }]);
+    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(r.stderr.match(/agent working… \(10s elapsed\)/g)).toHaveLength(1);
+    expect(r.stderr.trim().endsWith("document passed validation")).toBe(true);
+    expect(r.stdout).not.toContain("elapsed");
+  }, 15_000);
+
+  test("verbose keeps permission logging alongside concise progress", async () => {
+    const dir = mkdtempSync(join(tmp, "verbose-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD), permission: { kind: "read", title: "Read ticket" }, updates: [
+      { sessionUpdate: "tool_call", toolCallId: "a", title: "Read ticket", kind: "read", status: "completed" },
+    ] }]);
+    const r = await cli(["convert", "ticket.md", "--verbose", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain("permission allowed: Read ticket (read)");
+    expect(r.stderr).toContain("tool: Read ticket (read)");
+    expect(r.stderr).toContain("Read ticket: completed");
   });
 
   test("agent-fetched sources are saved as a snapshot", async () => {

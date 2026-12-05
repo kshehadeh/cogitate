@@ -10,6 +10,7 @@ export {
   AgentError,
   AgentTimeoutError,
   type AgentSession,
+  type AgentProgress,
   type ConnectOptions,
   type PermissionPolicy,
 } from "./acp/client";

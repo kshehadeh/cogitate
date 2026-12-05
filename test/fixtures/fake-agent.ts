@@ -3,7 +3,15 @@
 // Each prompt turn uses the next entry (the last one repeats). Events are written to FAKE_LOG as a JSON array.
 import * as acp from "@agentclientprotocol/sdk";
 
-type Turn = { reply?: string; permission?: { kind: acp.ToolKind; title: string }; hang?: boolean };
+type Turn = {
+  reply?: string;
+  permission?: { kind: acp.ToolKind; title: string };
+  hang?: boolean;
+  updates?: acp.SessionUpdate[];
+  delayMs?: number;
+  stopReason?: acp.StopReason;
+  exitCode?: number;
+};
 
 const script = JSON.parse(await Bun.file(process.env.FAKE_SCRIPT!).text()) as { turns: Turn[] };
 const logPath = process.env.FAKE_LOG;
@@ -43,6 +51,11 @@ acp
     turn++;
     const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
     await record({ type: "prompt", text });
+    for (const update of t.updates ?? []) {
+      await client.notify(acp.methods.client.session.update, { sessionId: params.sessionId, update });
+    }
+    if (t.exitCode !== undefined) process.exit(t.exitCode);
+    if (t.delayMs) await Bun.sleep(t.delayMs);
     if (t.permission) {
       const res = await client.request(acp.methods.client.session.requestPermission, {
         sessionId: params.sessionId,
@@ -64,6 +77,6 @@ acp
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
       });
     }
-    return { stopReason: "end_turn" };
+    return { stopReason: t.stopReason ?? "end_turn" };
   })
   .connect(acp.ndJsonStream(stdout, Bun.stdin.stream()));

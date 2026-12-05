@@ -4,6 +4,13 @@ import { VERSION } from "../version";
 
 export type PermissionPolicy = "read-only" | "allow-all";
 
+/** Selected agent activity, without message text, reasoning, or tool payloads. */
+export type AgentProgress =
+  | { type: "turn_started" }
+  | { type: "turn_finished" }
+  | { type: "tool"; toolCallId: string; title: string; kind: acp.ToolKind; status: acp.ToolCallStatus }
+  | { type: "plan"; entries: { content: string; status: acp.PlanEntryStatus }[] };
+
 export interface ConnectOptions {
   command: string[];
   cwd?: string;
@@ -12,6 +19,8 @@ export interface ConnectOptions {
   /** Per-turn timeout in milliseconds. */
   timeoutMs?: number;
   log?: (line: string) => void;
+  /** Called synchronously during each prompt turn. Keep this callback fast. */
+  onProgress?: (event: AgentProgress) => void;
 }
 
 export interface AgentSession {
@@ -167,30 +176,53 @@ export async function connectAgent(opts: ConnectOptions): Promise<AgentSession> 
   return {
     agentName,
     async prompt(text: string): Promise<string> {
-      let reply = "";
-      const done = session.prompt(text);
-      const failed = done.then(() => new Promise<never>(() => {}));
-      const collect = (async () => {
-        for (;;) {
-          const m = await session.nextUpdate();
-          if (m.kind === "stop") return m.stopReason;
-          const u = m.update;
-          if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") reply += u.content.text;
-          else if (u.sessionUpdate === "tool_call") log(`tool: ${u.title} (${u.kind ?? "other"})`);
-        }
-      })();
+      const tools = new Map<string, Extract<AgentProgress, { type: "tool" }>>();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
-      const result = await guard(Promise.race([collect, failed, timeout]));
-      clearTimeout(timer);
-      if (result === "timeout") {
-        await ctx.notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId });
-        await guard(Promise.race([collect, new Promise((r) => setTimeout(r, CANCEL_GRACE_MS))]));
-        throw new AgentTimeoutError(`agent did not finish within ${Math.round(timeoutMs / 1000)}s; turn cancelled`);
+      try {
+        opts.onProgress?.({ type: "turn_started" });
+        let reply = "";
+        const done = session.prompt(text);
+        const failed = done.then(() => new Promise<never>(() => {}));
+        const collect = (async () => {
+          for (;;) {
+            const m = await session.nextUpdate();
+            if (m.kind === "stop") return m.stopReason;
+            const u = m.update;
+            if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") reply += u.content.text;
+            else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+              if (u.sessionUpdate === "tool_call") log(`tool: ${u.title} (${u.kind ?? "other"})`);
+              const previous = tools.get(u.toolCallId);
+              const event: Extract<AgentProgress, { type: "tool" }> = {
+                type: "tool",
+                toolCallId: u.toolCallId,
+                title: u.title ?? previous?.title ?? "Agent tool",
+                kind: u.kind ?? previous?.kind ?? "other",
+                status: u.status ?? previous?.status ?? "pending",
+              };
+              tools.set(u.toolCallId, event);
+              if (!previous || event.title !== previous.title || event.kind !== previous.kind || event.status !== previous.status) {
+                opts.onProgress?.(event);
+              }
+            } else if (u.sessionUpdate === "plan") {
+              opts.onProgress?.({ type: "plan", entries: u.entries.map(({ content, status }) => ({ content, status })) });
+            }
+          }
+        })();
+        const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
+        const result = await guard(Promise.race([collect, failed, timeout]));
+        clearTimeout(timer);
+        if (result === "timeout") {
+          await ctx.notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId });
+          await guard(Promise.race([collect, new Promise((r) => setTimeout(r, CANCEL_GRACE_MS))]));
+          throw new AgentTimeoutError(`agent did not finish within ${Math.round(timeoutMs / 1000)}s; turn cancelled`);
+        }
+        if (result === "refusal" || result === "cancelled") throw new AgentError(`agent stopped the turn: ${result}`);
+        if (result !== "end_turn") log(`agent stopped with "${result}"; using the partial reply`);
+        return reply;
+      } finally {
+        clearTimeout(timer);
+        opts.onProgress?.({ type: "turn_finished" });
       }
-      if (result === "refusal" || result === "cancelled") throw new AgentError(`agent stopped the turn: ${result}`);
-      if (result !== "end_turn") log(`agent stopped with "${result}"; using the partial reply`);
-      return reply;
     },
     async close() {
       session.dispose();

@@ -158,6 +158,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         convertedBy: opts.session.agentName,
         kind,
       });
+      log(`attempt ${attempt}: validating document`);
       const result = verify(candidate, { source: sourceText });
       diagnostics = result.diagnostics;
       if (result.ok) {
