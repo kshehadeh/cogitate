@@ -1,0 +1,25 @@
+{
+  "name": "cogitate",
+  "version": "0.2.0",
+  "description": "A human-friendly, AI-efficient context format with optional deterministic verification",
+  "type": "module",
+  "module": "src/index.ts",
+  "bin": {
+    "cogitate": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "lint:examples": "bun src/cli.ts lint examples/*.cog.md examples/converted/*.cog.md",
+    "check": "bun run typecheck && bun test && bun run lint:examples",
+    "build": "bun scripts/build.ts",
+    "build:release": "bun scripts/build.ts --all"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1"
+  }
+}
