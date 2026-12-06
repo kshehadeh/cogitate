@@ -1,0 +1,14 @@
+:root {
+  color-scheme: light;
+  --paper: #fbfaf6;
+  --ink: #243a32;
+  --muted: #58655e;
+  --green: #214b3c;
+  --green-hover: #163a2c;
+  --line: #dedfd5;
+  --tint: #eef1e8;
+  --focus: #b06624;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --serif: Georgia, "Times New Roman", serif;
+  --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+}

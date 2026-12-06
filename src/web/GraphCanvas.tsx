@@ -54,6 +54,7 @@ export function GraphCanvas({ layout, handle, query, focus, error, onClick, onPr
       <svg id="canvas" ref={svg} aria-label="Memory graph" />
       <div id="error" role="alert" hidden={!error}>{error}</div>
       <div id="panel">
+        <h2>Memory graph</h2>
         <div id="meta" ref={meta} />
         <div id="legend" ref={legend} />
         <div className="hint">click a revision to expand or collapse · double-click a revision or item to read it · scroll to zoom</div>

@@ -32,7 +32,7 @@ function ago(iso: string) {
 export function Sidebar(props: Props) {
   return (
     <aside id="sidebar">
-      <h1>cogitate</h1>
+      <h1 className="brand"><span className="brand-mark" aria-hidden="true">c.</span>cogitate</h1>
       <div id="controls">
         <input type="search" id="search" aria-label="Search memory" maxLength={200}
           placeholder="search the graph…" value={props.query} onChange={(event) => props.onQuery(event.target.value)} />
@@ -52,13 +52,14 @@ export function Sidebar(props: Props) {
         ))}
       </div>
       <div id="contexts">
+        <h2 className="section-label">Recent contexts</h2>
         {props.contextError && `Could not load contexts: ${props.contextError}`}
         {props.contexts?.length === 0 && <div className="empty-contexts">No stored contexts yet.</div>}
         {props.contexts?.map((context) => (
           <button type="button" key={context.dir} className="context"
             title={context.context + (context.task ? `\n${context.task}` : "")} onClick={() => props.onContext(context)}>
             <span className="name">{context.input}</span>
-            <span className={context.revisionIds.length ? "sub" : "sub nomem"}>
+            <span className="sub">
               {context.status} · {ago(context.activity)}{context.revisionIds.length ? "" : " · not in memory"}
             </span>
           </button>

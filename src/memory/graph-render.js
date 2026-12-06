@@ -9,14 +9,28 @@
 window.mountCogitateGraph = function (svg, data, options) {
   options = options || {};
   const NS = "http://www.w3.org/2000/svg";
-  const NODE_COLORS = { project: "#7c3aed", revision: "#0369a1", term: "#6b7280" };
-  const SECTION_COLORS = { decisions: "#b91c1c", constraints: "#b45309", facts: "#15803d", relationships: "#0e7490", inconsistencies: "#be185d" };
+  const NODE_COLORS = {
+    project: "var(--graph-project, #7c3aed)",
+    revision: "var(--graph-revision, #0369a1)",
+    term: "var(--graph-term, #6b7280)",
+  };
+  const SECTION_COLORS = {
+    decisions: "var(--graph-decisions, #b91c1c)",
+    constraints: "var(--graph-constraints, #b45309)",
+    facts: "var(--graph-facts, #15803d)",
+    relationships: "var(--graph-relationships, #0e7490)",
+    inconsistencies: "var(--graph-inconsistencies, #be185d)",
+  };
+  // The offline graph uses the fallback colors when dashboard CSS is unavailable.
+  const linkColor = "var(--graph-link, #f59e0b)";
+  const labelColor = "var(--ink, #334155)";
+  const edgeColor = "var(--graph-edge, #cbd5e1)";
   const EDGE_STYLE = {
-    indexed: { stroke: "#cbd5e1", width: 1 },
-    contains: { stroke: "#cbd5e1", width: 1 },
-    mentions: { stroke: "#e2e8f0", width: 1, dash: "3 3" },
-    refers: { stroke: "#f59e0b", width: 1.5, arrow: true },
-    related: { stroke: "#f59e0b", width: 2 },
+    indexed: { stroke: edgeColor, width: 1 },
+    contains: { stroke: edgeColor, width: 1 },
+    mentions: { stroke: "var(--graph-mention, #e2e8f0)", width: 1, dash: "3 3" },
+    refers: { stroke: linkColor, width: 1.5, arrow: true },
+    related: { stroke: linkColor, width: 2 },
   };
   const REST = { indexed: 150, related: 240, contains: 110, refers: 170, mentions: 100 };
 
@@ -86,7 +100,7 @@ window.mountCogitateGraph = function (svg, data, options) {
   svg.appendChild(world);
   const defs = el("defs", {});
   const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
-  marker.appendChild(el("path", { d: "M 0 1 L 9 5 L 0 9 z", fill: "#f59e0b" }));
+  marker.appendChild(el("path", { d: "M 0 1 L 9 5 L 0 9 z", fill: linkColor }));
   defs.appendChild(marker);
   world.appendChild(defs);
 
@@ -98,7 +112,7 @@ window.mountCogitateGraph = function (svg, data, options) {
     world.appendChild(line);
     let label = null;
     if (l.label) {
-      label = el("text", { "font-size": 10, fill: "#b45309", "text-anchor": "middle" });
+      label = el("text", { "font-size": 10, fill: "var(--graph-link, #b45309)", "text-anchor": "middle" });
       label.textContent = l.label;
       world.appendChild(label);
     }
@@ -123,7 +137,7 @@ window.mountCogitateGraph = function (svg, data, options) {
     const text = el("text", {
       "font-size": small(n) ? 9 : 11,
       "text-anchor": "middle",
-      fill: small(n) ? "#334155" : "#fff",
+      fill: small(n) ? labelColor : "var(--paper, #fff)",
       y: small(n) ? 20 : 4,
     });
     text.textContent = n.label;
@@ -248,7 +262,7 @@ window.mountCogitateGraph = function (svg, data, options) {
   }, { signal });
 
   if (!nodes.length) {
-    const t = el("text", { x: 40, y: 90, "font-size": 15, fill: "#64748b" });
+    const t = el("text", { x: 40, y: 90, "font-size": 15, fill: "var(--muted, #64748b)" });
     t.textContent = "Nothing to draw yet.";
     world.appendChild(t);
   }
@@ -267,8 +281,8 @@ window.mountCogitateGraph = function (svg, data, options) {
     if (kinds.has("revision")) entries.push([NODE_COLORS.revision, "context revision", false]);
     for (const s of sections) entries.push([SECTION_COLORS[s] || "#4b5563", s, false]);
     if (kinds.has("term")) entries.push([NODE_COLORS.term, "shared identifier", false]);
-    if (data.edges.some((e) => e.kind === "related")) entries.push(["#f59e0b", "documents share identifiers", true]);
-    if (data.edges.some((e) => e.kind === "refers")) entries.push(["#f59e0b", "refers to", true]);
+    if (data.edges.some((e) => e.kind === "related")) entries.push([linkColor, "documents share identifiers", true]);
+    if (data.edges.some((e) => e.kind === "refers")) entries.push([linkColor, "refers to", true]);
     for (const entry of entries) {
       const d = document.createElement("div");
       const sw = document.createElement("span");
