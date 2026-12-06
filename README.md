@@ -61,6 +61,12 @@ bun src/cli.ts hash examples/minimal.cog.md  # canonical sha256
 bun src/cli.ts seal my-context.cog.md        # write sha256 into "# check"
 ```
 
+Command handling uses [Commander](https://github.com/tj/commander.js).
+Use `cogitate --help` to list commands, or `cogitate <command> --help` for
+command-specific options. Options work before or after the input; value
+options also accept `--option=value`. Use `--` before filenames that start
+with `-`. Unknown options and extra arguments are rejected with exit code 2.
+
 Verification is optional. A document without a `# check` section, or one that
 fails lint, is still valid input for a model. The hash covers the canonical form,
 so rewrapping text or changing whitespace does not change it, while any change

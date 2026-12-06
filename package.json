@@ -24,6 +24,7 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.12.1"
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "commander": "^14"
   }
 }

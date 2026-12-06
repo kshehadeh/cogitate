@@ -209,7 +209,9 @@ await update({
     const proc = Bun.spawn([process.execPath, "src/cli.ts", "update", "--help"], {
       cwd: new URL("..", import.meta.url).pathname, stdout: "pipe",
     });
-    expect(await new Response(proc.stdout).text()).toContain("cogitate update [--check]");
+    const help = await new Response(proc.stdout).text();
+    expect(help).toContain("Usage: cogitate update [options]");
+    expect(help).toContain("--check");
     expect(await proc.exited).toBe(0);
   });
   test("invalid arguments and source update fail clearly", async () => {
@@ -219,7 +221,7 @@ await update({
       });
       const error = await new Response(proc.stderr).text();
       expect(await proc.exited).toBe(2);
-      expect(error).toContain(args.length ? "only accepts --check" : "standalone binary");
+      expect(error).toContain(args.length ? "Usage: cogitate update" : "standalone binary");
     }
   });
 });

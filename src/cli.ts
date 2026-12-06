@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { Command, CommanderError, InvalidArgumentError, Option } from "commander";
 import {
   AgentError,
   canonicalize,
@@ -30,75 +31,33 @@ const DEFAULT_AGENT = "droid exec --output-format acp";
 const DEFAULT_RUN_AGENT = "droid exec --output-format acp --auto medium";
 const TICKET_KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/;
 
-const USAGE = `cogitate - parse, lint, seal, generate, and run Cogitate context documents
+interface AgentOptions {
+  output?: string;
+  agent: string;
+  update?: string;
+  fetch?: boolean;
+  maxAttempts: number;
+  timeout: number;
+  allowAll?: boolean;
+  verbose?: boolean;
+  readOnly?: boolean;
+}
 
-Usage:
-  cogitate --version                   Print the version
-  cogitate update [--check]            Install the latest GitHub release
-                                       (--check only reports availability)
-  cogitate parse <file|-> [--pretty]   Print the canonical JSON form
-  cogitate hash  <file|->              Print the canonical sha256
-  cogitate lint  <file|->... [--source <file>] [--json] [--strict]
-                                       Report diagnostics; exit 1 on errors
-                                       (--strict also fails on warnings).
-                                       Anchors are checked against --source,
-                                       or the document's source-file.
-  cogitate seal  <file> [--stdout]     Write the sha256 into the check section
-  cogitate context <file|-|url|ticket-key> [options]
-                                       Generate a context document from a file,
-                                       URL, or ticket via an ACP agent
-    -o, --output <file>                Output path (default: a folder for the input
-                                       in ~/.cogitate, or $COGITATE_HOME; converting
-                                       the same input again refreshes it, keeping ids)
-    --agent "<command>"                ACP agent command (default: $COGITATE_AGENT
-                                       or "${DEFAULT_AGENT}")
-    --update <file.cog.md>             Update an existing document, keeping ids
-    --fetch                            Have the agent fetch the input reference
-    --max-attempts <n>                 Validation/repair attempts (default 3)
-    --timeout <seconds>                Per-turn agent timeout (default 600)
-    --allow-all                        Approve all agent tool calls, not just
-                                       read/search/fetch/think
-    --verbose                          Log agent tool calls and permissions
-  cogitate recent [--limit <n>] [--json]
-                                       List recent cogitations (default 10), newest
-                                       first, with their latest status
-  cogitate run <file.cog.md|file|url|ticket-key> [options]
-                                       Prepare the context, then complete its task
-                                       in the same agent session. A .cog.md input
-                                       is used as the context; anything else is
-                                       generated first (accepts context's options).
-                                       Informational contexts stop after
-                                       preparation. Task contexts are assessed as
-                                       small (started immediately) or large (split
-                                       into subtasks, executed in order), then
-                                       verified. Requires an interactive terminal
-                                       for the agent's blocking questions. Each run
-                                       is recorded in the folder's runs/ directory,
-                                       and a summary is printed when it ends.
-    --agent "<command>"                Default: $COGITATE_AGENT or
-                                       "${DEFAULT_RUN_AGENT}"
-    --allow-all                        Also approve all tool calls while preparing
-                                       the context and assessing the task
-    --read-only                        Keep read-only approvals during execution
-                                       (default: approve all tool calls)
-`;
+interface RecentOptions {
+  limit: number;
+  json?: boolean;
+}
 
-const VALUE_FLAGS = new Set(["-o", "--output", "--agent", "--update", "--max-attempts", "--timeout", "--source", "--limit"]);
+function positiveInteger(value: string): number {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) throw new InvalidArgumentError("must be a positive integer");
+  return number;
+}
 
-function parseArgs(argv: string[]) {
-  const flags = new Set<string>();
-  const values = new Map<string, string>();
-  const positional: string[] = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (VALUE_FLAGS.has(a)) {
-      const v = argv[++i];
-      if (v === undefined) throw new UsageError(`${a} needs a value`);
-      values.set(a === "-o" ? "--output" : a, v);
-    } else if (a.startsWith("--")) flags.add(a);
-    else positional.push(a);
-  }
-  return { flags, values, positional };
+function positiveSeconds(value: string): number {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) throw new InvalidArgumentError("must be a positive number of seconds");
+  return number;
 }
 
 class UsageError extends Error {}
@@ -139,13 +98,13 @@ interface ConversionPlan {
   entry: StoreEntry | null;
 }
 
-async function planConversion(input: string, flags: Set<string>, values: Map<string, string>, log?: (line: string) => void): Promise<ConversionPlan> {
+async function planConversion(input: string, options: AgentOptions, log?: (line: string) => void): Promise<ConversionPlan> {
   const isFile = input !== "-" && (await Bun.file(input).exists());
-  const fetch = flags.has("--fetch") || (!isFile && (/^https?:\/\//.test(input) || TICKET_KEY_RE.test(input)));
+  const fetch = options.fetch || (!isFile && (/^https?:\/\//.test(input) || TICKET_KEY_RE.test(input)));
   if (!fetch && !isFile && input !== "-") throw new UsageError(`file not found: ${input} (use --fetch to have the agent retrieve it)`);
 
-  const update = values.get("--update");
-  const explicit = values.get("--output") ?? update;
+  const update = options.update;
+  const explicit = options.output ?? update;
   const source: PromptSource = fetch
     ? { mode: "fetch", reference: input }
     : { mode: "text", label: input === "-" ? "stdin" : basename(input), text: await read(input) };
@@ -184,18 +143,14 @@ async function planConversion(input: string, flags: Set<string>, values: Map<str
     entry,
   };
 }
-function agentSettings(flags: Set<string>, values: Map<string, string>, defaultAgent: string) {
-  const maxAttempts = Number(values.get("--max-attempts") ?? 3);
-  const timeoutSec = Number(values.get("--timeout") ?? 600);
-  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new UsageError("--max-attempts must be a positive integer");
-  if (!(timeoutSec > 0)) throw new UsageError("--timeout must be a positive number of seconds");
+function agentSettings(options: AgentOptions) {
   const log = (line: string) => process.stderr.write(`cogitate: ${line}\n`);
   return {
-    maxAttempts,
-    timeoutMs: timeoutSec * 1000,
-    verbose: flags.has("--verbose"),
+    maxAttempts: options.maxAttempts,
+    timeoutMs: options.timeout * 1000,
+    verbose: options.verbose,
     log,
-    command: splitCommand(values.get("--agent") ?? process.env.COGITATE_AGENT ?? defaultAgent),
+    command: splitCommand(options.agent),
   };
 }
 
@@ -228,13 +183,13 @@ async function reportConversion(plan: ConversionPlan, result: ConvertResult): Pr
   return 1;
 }
 
-async function runContext(input: string, flags: Set<string>, values: Map<string, string>): Promise<number> {
-  const settings = agentSettings(flags, values, DEFAULT_AGENT);
-  const plan = await planConversion(input, flags, values, settings.log);
+async function runContext(input: string, options: AgentOptions): Promise<number> {
+  const settings = agentSettings(options);
+  const plan = await planConversion(input, options, settings.log);
   const progress = new ProgressReporter(settings.log);
   const session = await connectAgent({
     command: settings.command,
-    policy: flags.has("--allow-all") ? "allow-all" : "read-only",
+    policy: options.allowAll ? "allow-all" : "read-only",
     timeoutMs: settings.timeoutMs,
     log: settings.verbose ? settings.log : undefined,
     onProgress: (event) => progress.handle(event),
@@ -287,16 +242,16 @@ function terminalQuestions() {
 
 const isInformational = (doc: string) => parse(doc).document.meta.kind === "informational";
 
-async function runRun(input: string, flags: Set<string>, values: Map<string, string>): Promise<number> {
+async function runRun(input: string, options: AgentOptions): Promise<number> {
   if (input === "-") throw new UsageError("cogitate run answers agent questions on the terminal; pass a file instead of -");
-  const settings = agentSettings(flags, values, DEFAULT_RUN_AGENT);
+  const settings = agentSettings(options);
   const { log } = settings;
 
   const isContext = input.endsWith(".cog.md") && (await Bun.file(input).exists());
   let context: string | null = null;
   let plan: ConversionPlan | null = null;
   if (isContext) {
-    if (values.has("--update") || values.has("--output") || flags.has("--fetch")) {
+    if (options.update !== undefined || options.output !== undefined || options.fetch) {
       throw new UsageError("--update, --output, and --fetch only apply when run generates the context");
     }
     context = await read(input);
@@ -311,7 +266,7 @@ async function runRun(input: string, flags: Set<string>, values: Map<string, str
       return 0;
     }
   } else {
-    plan = await planConversion(input, flags, values, log);
+    plan = await planConversion(input, options, log);
   }
   if (!process.stdin.isTTY) {
     throw new UsageError("cogitate run needs an interactive terminal so the agent can ask blocking questions");
@@ -320,7 +275,7 @@ async function runRun(input: string, flags: Set<string>, values: Map<string, str
   const progress = new ProgressReporter(log);
   const session = await connectAgent({
     command: settings.command,
-    policy: flags.has("--allow-all") ? "allow-all" : "read-only",
+    policy: options.allowAll ? "allow-all" : "read-only",
     timeoutMs: settings.timeoutMs,
     log: settings.verbose ? log : undefined,
     onProgress: (event) => progress.handle(event),
@@ -388,7 +343,7 @@ async function runRun(input: string, flags: Set<string>, values: Map<string, str
         }
         return answers;
       },
-      beforeExecute: () => session.setPolicy(flags.has("--read-only") ? "read-only" : "allow-all"),
+      beforeExecute: () => session.setPolicy(options.readOnly ? "read-only" : "allow-all"),
       maxAttempts: settings.maxAttempts,
       onPhase: (event) => {
         if (event.phase === "assess") {
@@ -436,11 +391,9 @@ async function runRun(input: string, flags: Set<string>, values: Map<string, str
   return result.ok ? 0 : 1;
 }
 
-async function runRecent(flags: Set<string>, values: Map<string, string>): Promise<number> {
-  const limit = Number(values.get("--limit") ?? 10);
-  if (!Number.isInteger(limit) || limit < 1) throw new UsageError("--limit must be a positive integer");
-  const entries = (await recentEntries()).slice(0, limit);
-  if (flags.has("--json")) {
+async function runRecent(options: RecentOptions): Promise<number> {
+  const entries = (await recentEntries()).slice(0, options.limit);
+  if (options.json) {
     process.stdout.write(JSON.stringify(entries, null, 2) + "\n");
     return 0;
   }
@@ -456,87 +409,141 @@ async function runRecent(flags: Set<string>, values: Map<string, string>): Promi
   return 0;
 }
 
+function addAgentOptions(command: Command, defaultAgent: string): Command {
+  return command
+    .option("-o, --output <file>", "Output path (default: an input folder in ~/.cogitate or $COGITATE_HOME)")
+    .addOption(new Option("--agent <command>", "ACP agent command").env("COGITATE_AGENT").default(defaultAgent))
+    .option("--update <file.cog.md>", "Update an existing document, keeping ids")
+    .option("--fetch", "Have the agent fetch the input reference")
+    .option("--max-attempts <n>", "Validation/repair attempts", positiveInteger, 3)
+    .option("--timeout <seconds>", "Per-turn agent timeout", positiveSeconds, 600)
+    .option("--allow-all", "Approve all tool calls during context preparation and task assessment")
+    .option("--verbose", "Log agent tool calls and permissions");
+}
+
 async function main(argv: string[]): Promise<number> {
-  const [cmd, ...rest] = argv;
-  if (cmd === "--version" || cmd === "version") {
-    process.stdout.write(`cogitate ${VERSION}\n`);
-    return 0;
-  }
-  const { flags, values, positional: files } = parseArgs(rest);
+  let code = 0;
+  const program = new Command()
+    .name("cogitate")
+    .description("Parse, lint, seal, generate, and run Cogitate context documents")
+    .version(`cogitate ${VERSION}`)
+    .exitOverride()
+    .showHelpAfterError()
+    .configureOutput({
+      outputError: (message, write) => write(`cogitate: ${message}`),
+    });
+  let activeCommand = program;
+  program.hook("preAction", (_command, actionCommand) => { activeCommand = actionCommand; });
 
-  if (!cmd || cmd === "help" || cmd === "--help" || flags.has("--help")) {
-    process.stdout.write(USAGE);
-    return cmd ? 0 : 2;
-  }
-  if (cmd === "update") {
-    if (files.length || values.size || [...flags].some((flag) => flag !== "--check")) {
-      throw new UsageError("cogitate update only accepts --check");
-    }
-    await update({ check: flags.has("--check") });
-    return 0;
-  }
-  if (cmd === "recent") {
-    if (files.length) throw new UsageError("cogitate recent takes no file arguments");
-    return runRecent(flags, values);
-  }
-  if (files.length === 0) throw new UsageError(`cogitate ${cmd}: missing file argument`);
+  program.command("version").description("Print the version")
+    .action(() => { process.stdout.write(`cogitate ${VERSION}\n`); });
 
-  switch (cmd) {
-    case "parse": {
-      const value = canonicalize(parse(await read(files[0]!)).document);
-      process.stdout.write((flags.has("--pretty") ? JSON.stringify(JSON.parse(jcs(value)), null, 2) : jcs(value)) + "\n");
-      return 0;
-    }
-    case "hash": {
-      process.stdout.write(hashDocument(parse(await read(files[0]!)).document) + "\n");
-      return 0;
-    }
-    case "lint": {
+  program.command("update").description("Install the latest GitHub release")
+    .option("--check", "Only report whether an update is available")
+    .action(async (options: { check?: boolean }) => { await update({ check: options.check }); });
+
+  program.command("parse").description("Print the canonical JSON form")
+    .argument("<file>", "Input file, or - for stdin")
+    .option("--pretty", "Pretty-print JSON")
+    .action(async (file: string, options: { pretty?: boolean }) => {
+      const value = canonicalize(parse(await read(file)).document);
+      process.stdout.write((options.pretty ? JSON.stringify(JSON.parse(jcs(value)), null, 2) : jcs(value)) + "\n");
+    });
+
+  program.command("hash").description("Print the canonical sha256")
+    .argument("<file>", "Input file, or - for stdin")
+    .action(async (file: string) => {
+      process.stdout.write(hashDocument(parse(await read(file)).document) + "\n");
+    });
+
+  program.command("lint").description("Report diagnostics; exit 1 on errors")
+    .argument("<files...>", "Input files, or - for stdin")
+    .option("--source <file>", "Check anchors against this source instead of the document's source-file")
+    .option("--json", "Print diagnostics as JSON")
+    .option("--strict", "Also fail on warnings")
+    .action(async (files: string[], options: { source?: string; json?: boolean; strict?: boolean }) => {
       let failed = false;
       const report: Record<string, Diagnostic[]> = {};
       for (const file of files) {
         const text = await read(file);
-        const { diagnostics } = verify(text, { source: await sourceFor(file, text, values.get("--source")) });
+        const { diagnostics } = verify(text, { source: await sourceFor(file, text, options.source) });
         report[file] = diagnostics;
-        if (diagnostics.some((d) => d.severity === "error" || flags.has("--strict"))) failed = true;
-        if (!flags.has("--json")) {
+        if (diagnostics.some((d) => d.severity === "error" || options.strict)) failed = true;
+        if (!options.json) {
           if (diagnostics.length === 0) process.stdout.write(`${file}: ok\n`);
           for (const d of diagnostics) process.stdout.write(format(file, d) + "\n");
         }
       }
-      if (flags.has("--json")) process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-      return failed ? 1 : 0;
-    }
-    case "seal": {
-      const file = files[0]!;
-      if (file === "-" && !flags.has("--stdout")) throw new UsageError("use --stdout when reading from stdin");
+      if (options.json) process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      code = failed ? 1 : 0;
+    });
+
+  program.command("seal").description("Write the sha256 into the check section")
+    .argument("<file>", "Input file, or - for stdin with --stdout")
+    .option("--stdout", "Print the sealed document instead of changing the file")
+    .action(async (file: string, options: { stdout?: boolean }) => {
+      if (file === "-" && !options.stdout) throw new UsageError("use --stdout when reading from stdin");
       const { output, hash } = seal(await read(file));
-      if (flags.has("--stdout")) process.stdout.write(output);
+      if (options.stdout) process.stdout.write(output);
       else {
         await Bun.write(file, output);
         process.stdout.write(`${file}: sealed sha256:${hash}\n`);
       }
-      return 0;
-    }
-    case "convert":
+    });
+
+  addAgentOptions(
+    program.command("context").alias("convert")
+      .description("Generate a context document from a file, URL, or ticket via an ACP agent")
+      .argument("<input>", "File, - for stdin, URL, or ticket key")
+      .addHelpText("after", "\nConverting the same input again refreshes its stored context, keeping ids.\nWithout --allow-all, only read/search/fetch/think tool calls are approved."),
+    DEFAULT_AGENT,
+  ).action(async (input: string, options: AgentOptions) => {
+    if (program.args[0] === "convert") {
       process.stderr.write("cogitate: \"convert\" is now \"context\"; the old name will be removed in a future release\n");
-      return runContext(files[0]!, flags, values);
-    case "context":
-      return runContext(files[0]!, flags, values);
-    case "run":
-      return runRun(files[0]!, flags, values);
-    default:
-      throw new UsageError(`unknown command "${cmd}"`);
+    }
+    code = await runContext(input, options);
+  });
+
+  program.command("recent").description("List recent cogitations, newest first, with their latest status")
+    .option("--limit <n>", "Maximum number of entries", positiveInteger, 10)
+    .option("--json", "Print entries as JSON")
+    .action(async (options: RecentOptions) => { code = await runRecent(options); });
+
+  addAgentOptions(
+    program.command("run").description("Prepare context, then complete its task in the same agent session")
+      .argument("<input>", "Context file, source file, URL, or ticket key")
+      .addHelpText("after", `
+A .cog.md input is used as the context; anything else is generated first.
+Informational contexts stop after preparation. Small tasks start immediately;
+large tasks are split into subtasks, executed in order, then verified.
+Requires an interactive terminal for the agent's blocking questions.
+Each run is recorded in the folder's runs/ directory and ends with a summary.
+--output, --update, and --fetch only apply when generating context.`),
+    DEFAULT_RUN_AGENT,
+  ).option("--read-only", "Keep read-only approvals during execution (default: approve all tool calls)")
+    .action(async (input: string, options: AgentOptions) => { code = await runRun(input, options); });
+
+  if (argv.length === 0) {
+    program.outputHelp();
+    return 2;
+  }
+  try {
+    await program.parseAsync(argv, { from: "user" });
+    return code;
+  } catch (e) {
+    if (e instanceof CommanderError) return e.exitCode === 0 ? 0 : 2;
+    if (e instanceof UsageError) {
+      process.stderr.write(`cogitate: ${e.message}\n\n`);
+      activeCommand.outputHelp({ error: true });
+      return 2;
+    }
+    throw e;
   }
 }
 
 try {
   process.exit(await main(process.argv.slice(2)));
 } catch (e) {
-  if (e instanceof UsageError) {
-    process.stderr.write(`cogitate: ${e.message}\n\n${USAGE}`);
-    process.exit(2);
-  }
   process.stderr.write(`cogitate: ${e instanceof AgentError || e instanceof Error ? e.message : String(e)}\n`);
   process.exit(2);
 }

@@ -591,6 +591,21 @@ describe("context CLI", () => {
     expect(r.stdout).not.toContain("Read source");
   });
 
+  test("supports inline values, attached -o, and the agent environment default with CLI override", async () => {
+    const dir = mkdtempSync(join(tmp, "options-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
+    const env = { ...fake.env, COGITATE_AGENT: fake.command.join(" ") };
+    const r = await cli(["context", "--max-attempts=1", "--timeout=10", "-ofirst.cog.md", "ticket.md"], env, dir);
+    expect(r.code).toBe(0);
+    expect(await Bun.file(join(dir, "first.cog.md")).exists()).toBe(true);
+    const override = await cli(["context", "ticket.md", "--output=second.cog.md", "--agent", fake.command.join(" ")],
+      { ...fake.env, COGITATE_AGENT: "not-a-real-agent" }, dir);
+    expect(override.code).toBe(0);
+    expect(await Bun.file(join(dir, "second.cog.md")).exists()).toBe(true);
+    expect(existsSync(join(dir, ".home"))).toBe(false);
+  });
+
   test("quiet CLI turns show elapsed progress and stop after completion", async () => {
     const dir = mkdtempSync(join(tmp, "quiet-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
