@@ -2,7 +2,7 @@
 
 Paste this into a system prompt or at the top of a conversation. Cogitate
 documents can be read without it, but it makes interpretation more consistent.
-`cogitate convert` sends its own, longer instructions to the agent (see
+`cogitate context` sends its own, longer instructions to the agent (see
 `src/convert/instructions.ts`).
 
 ---

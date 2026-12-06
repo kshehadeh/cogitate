@@ -28,6 +28,8 @@ export interface AgentSession {
   readonly agentName: string;
   /** Sends one prompt turn and returns the agent's reply text. */
   prompt(text: string): Promise<string>;
+  /** Changes how later permission requests are answered. */
+  setPolicy(policy: PermissionPolicy): void;
   close(): Promise<void>;
 }
 
@@ -83,7 +85,7 @@ export function splitCommand(cmd: string): string[] {
 
 export async function connectAgent(opts: ConnectOptions): Promise<AgentSession> {
   const log = opts.log ?? (() => {});
-  const policy = opts.policy ?? "read-only";
+  let policy = opts.policy ?? "read-only";
   const timeoutMs = opts.timeoutMs ?? 600_000;
   const cwd = resolve(opts.cwd ?? process.cwd());
   if (opts.command.length === 0) throw new AgentError("agent command is empty");
@@ -223,6 +225,9 @@ export async function connectAgent(opts: ConnectOptions): Promise<AgentSession> 
         clearTimeout(timer);
         opts.onProgress?.({ type: "turn_finished" });
       }
+    },
+    setPolicy(next: PermissionPolicy) {
+      policy = next;
     },
     async close() {
       session.dispose();

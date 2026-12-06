@@ -66,19 +66,20 @@ fails lint, is still valid input for a model. The hash covers the canonical form
 so rewrapping text or changing whitespace does not change it, while any change
 to the content does.
 
-## Converting tickets and documents
+## Generating context from tickets and documents
 
-`cogitate convert` turns a document or ticket into a `.cog.md` by driving an
+`cogitate context` turns a document or ticket into a `.cog.md` by driving an
 agent over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
 Cogitate never calls a model itself. The agent brings its own model, login, and
 connectors.
 
 ```sh
-bun src/cli.ts convert ticket.md                 # local file -> ticket.cog.md
-cat notes.txt | bun src/cli.ts convert - -o notes.cog.md
-bun src/cli.ts convert PAY-318                   # agent fetches it (Jira, etc.)
-bun src/cli.ts convert https://example.com/spec  # agent fetches the URL
-bun src/cli.ts convert ticket.md --update ticket.cog.md   # refresh, keeping ids
+bun src/cli.ts context ticket.md                 # -> ~/.cogitate/ticket-<hash>/context.cog.md
+cat notes.txt | bun src/cli.ts context - -o notes.cog.md
+bun src/cli.ts context PAY-318                   # agent fetches it (Jira, etc.)
+bun src/cli.ts context https://example.com/spec  # agent fetches the URL
+bun src/cli.ts context ticket.md -o ticket.cog.md  # write somewhere specific instead
+bun src/cli.ts context ticket.md --update ticket.cog.md   # refresh that file, keeping ids
 ```
 
 How a conversion works:
@@ -105,20 +106,44 @@ How a conversion works:
 4. Any errors go back to the agent in the same session, up to `--max-attempts`
    (default 3). Classification has the same separate retry limit and must
    succeed before conversion starts. If conversion still fails, cogitate writes
-   the last attempt to `<out>.rejected` and exits 1. If classification fails,
+   the last attempt to `<context>.rejected` and exits 1. If classification fails,
    no document is produced.
 5. On success, cogitate records `kind`, `source`, `source-file`, `source-sha256`,
    and `converted-by` in the front matter and seals the document. A source the agent
-   fetched is saved as `<name>.source.md` next to the output.
+   fetched is saved next to it (see below).
 
-`convert --update` classifies the current source again, so a task document can
+`context --update` classifies the current source again, so a task document can
 become informational (or vice versa) while preserving IDs that still apply.
 Older documents without `kind` remain supported.
 
-Afterwards, `cogitate lint out.cog.md` checks the anchors against `source-file`
+Afterwards, `cogitate lint <context>.cog.md` checks the anchors against `source-file`
 again. If the source changes, `L013` and `L012` show that the conversion is out
 of date.
 
+### Where contexts are stored
+
+Unless you pass `-o` or `--update <file>`, each input gets its own folder in
+`~/.cogitate` (or `$COGITATE_HOME`). The folder name is a readable name for the
+input plus a short hash of it, so similar inputs never collide:
+
+```
+~/.cogitate/
+  PAY-318-3f9a2c1b/
+    context.cog.md            # the sealed context
+    source.md                 # exact copy of a fetched or piped source
+    context.cog.md.rejected   # last attempt, if conversion failed
+    input.json                # input, identity, kind, created/updated times
+    runs/<timestamp>.json     # one record per cogitate run
+```
+
+A ticket key or URL is keyed on the text you typed. A local file is keyed on
+its real absolute path, so the same file converts into the same folder from
+any directory. A local source is not copied: `source-file` holds its absolute
+path, and `lint` reports the context as out of date when the file changes.
+
+Converting the same input again refreshes the stored context in place, keeping
+the IDs of items that still apply (like `--update`). Folders are never deleted
+automatically.
 **Agents.** Any ACP agent works: use `--agent "<command>"` or set
 `COGITATE_AGENT`. Cogitate offers the agent no file or terminal access through
 ACP. When the agent asks permission for a tool call, cogitate approves read,
@@ -141,6 +166,63 @@ text, reasoning, and tool inputs/results stay hidden. `--verbose` additionally
 logs initial tool calls and permission decisions. Tool and plan updates depend
 on what the agent emits.
 
+## Running tasks end to end
+
+`cogitate run` prepares the context and then completes its task, all in one
+agent session, without routine "continue?" prompts.
+
+```sh
+bun src/cli.ts run ticket.md          # generate context from ticket.md, then do the work
+bun src/cli.ts run PAY-318            # fetch, generate context, then do the work
+bun src/cli.ts run ~/.cogitate/ticket-<hash>/context.cog.md   # use a context as is
+```
+
+1. **Context.** A `.cog.md` input is linted against its `source-file` and used
+   as is; errors stop the run. Any other input is converted exactly as
+   `cogitate context` does (same options, stored in the same `~/.cogitate` folder).
+2. **Informational contexts stop here.** There is nothing to execute.
+3. **Assessment.** For a task-oriented context, the agent first inspects the
+   workspace read-only and decides whether the task is small or large. A small
+   task starts immediately. A large task is split into ordered subtasks, which
+   are printed and then executed one at a time without asking for approval.
+4. **Execution.** The agent completes each step and reports it done or blocked.
+   A blocked step stops the run. The agent may ask questions only when it
+   cannot continue without your answer; cogitate shows them on the terminal and
+   sends your answers back. An empty answer tells the agent to use its best
+   judgment. Ctrl-D aborts the run.
+5. **Verification.** A final turn checks the goal and `!` constraints against
+   the actual state, fixing what it can. The run exits 0 only if this passes.
+
+Each run writes `runs/<timestamp>.json` in the input's folder (for a stored
+context, its own folder) and updates it after every step: the plan, each
+step's result, your answers, the verification result, and a final status of
+`completed`, `blocked`, `failed`, or `aborted`.
+
+When a run ends, for any outcome, cogitate prints a short summary: the outcome,
+the task and its size, what was done, anything blocked or not reached, how many
+questions you answered, the verification result, the elapsed time, and the
+paths of the context and the run record.
+
+### Recent cogitations
+
+```sh
+cogitate recent             # the 10 most recently active, newest first
+cogitate recent --limit 25
+cogitate recent --json      # machine-readable
+```
+
+Each entry shows when it was last active, its status (the latest run's status,
+or `converted`/`rejected` if the context changed after that run), the input,
+the planned task if it has been run, and its folder.
+
+`run` requires an interactive terminal (stdin cannot be the source) and exits
+2 without one. While preparing the context and assessing the task, only read,
+search, fetch, and think tool calls are approved (`--allow-all` approves
+everything). During execution all tool calls are approved; pass `--read-only`
+to keep the restriction. The default agent for `run` is
+`droid exec --output-format acp --auto medium`, because `droid exec` is
+read-only without `--auto`. The agent's own settings still decide what it may
+do.
 ## Library
 
 ```ts
@@ -148,6 +230,12 @@ import { parse, verify, canonicalize, hashDocument, seal, connectAgent, convert 
 
 const { ok, diagnostics, document } = verify(source, { source: originalText });
 ```
+
+`runTask({ session, context, ask })` runs the assessment, execution, and
+verification turns on an open session. `ask(questions)` returns the answers in
+order, or `null` to abort (`RunAbortedError`). `session.setPolicy()` changes
+how later permission requests are answered; `run` calls it from
+`beforeExecute`.
 
 `connectAgent({ command, onProgress })` accepts a synchronous progress callback.
 Its exported `AgentProgress` union includes `turn_started`, `turn_finished`,

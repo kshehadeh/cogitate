@@ -260,7 +260,7 @@ export default function DocumentationPage() {
           <section id="conversion">
             <p className="eyebrow">From existing material to structured context</p><h2>Convert documents and tickets</h2>
             <p>The CLI can drive an agent over the <a href="https://agentclientprotocol.com">Agent Client Protocol (ACP)</a> to convert a local file, standard input, URL, or ticket key. Cogitate does not call a model itself. The agent supplies its own model, login, and connectors.</p>
-            <CodeBlock language="shell">{"cogitate convert ticket.md\ncogitate convert PAY-318\ncogitate convert https://example.com/spec\ncogitate convert ticket.md --update ticket.cog.md\ncogitate convert ticket.md --agent \"<your ACP agent command>\""}</CodeBlock>
+            <CodeBlock language="shell">{"cogitate context ticket.md\ncogitate context PAY-318\ncogitate context https://example.com/spec\ncogitate context ticket.md --update ticket.cog.md\ncogitate context ticket.md --agent \"<your ACP agent command>\""}</CodeBlock>
             <p>The default agent is <code>droid exec --output-format acp</code>. Override it with <code>--agent</code> or <code>COGITATE_AGENT</code>. URL and ticket fetching depend on the agent’s available tools and access.</p>
             <ol className="steps">
               <li><strong>Classify the source.</strong> The agent determines its primary purpose before conversion. Classification uses the content, not a ticket-shaped name.</li>

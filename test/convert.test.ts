@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -497,27 +497,75 @@ describe("convert", () => {
   });
 });
 
-describe("convert CLI", () => {
+describe("context CLI", () => {
   async function cli(args: string[], env: Record<string, string>, cwd = tmp) {
-    const proc = Bun.spawn(["bun", CLI, ...args], { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(["bun", CLI, ...args], { cwd, env: { ...process.env, COGITATE_HOME: join(cwd, ".home"), ...env }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     return { stdout, stderr, code };
   }
+  /** The single stored context folder for a test directory. */
+  function stored(dir: string) {
+    const names = readdirSync(join(dir, ".home"));
+    expect(names).toHaveLength(1);
+    const d = join(dir, ".home", names[0]!);
+    return { name: names[0]!, dir: d, context: join(d, "context.cog.md"), source: join(d, "source.md"), meta: join(d, "input.json") };
+  }
 
-  test("converts a local file and the output lints clean against it", async () => {
+  test("converts a local file into the store, linked to the original, and lints clean against it", async () => {
     const dir = mkdtempSync(join(tmp, "local-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
     const fake = fakeConverter([{ reply: wrap(GOOD) }]);
-    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("ticket.cog.md: converted in 1 attempt(s)");
-    const lint = await cli(["lint", "ticket.cog.md"], {}, dir);
-    expect([lint.code, lint.stdout.trim()]).toEqual([0, "ticket.cog.md: ok"]);
+    const s = stored(dir);
+    expect(s.name).toMatch(/^ticket-[0-9a-f]{8}$/);
+    expect(r.stdout).toContain(`${s.name}/context.cog.md: converted in 1 attempt(s)`);
+    expect(await Bun.file(join(dir, "ticket.cog.md")).exists()).toBe(false);
+    expect(await Bun.file(s.source).exists()).toBe(false);
+    expect(parse(await Bun.file(s.context).text()).document.meta["source-file"]).toBe(realpathSync(join(dir, "ticket.md")));
+    const meta = await Bun.file(s.meta).json();
+    expect(meta).toMatchObject({ input: "ticket.md", identity: realpathSync(join(dir, "ticket.md")), kind: "task-oriented" });
+    const lint = await cli(["lint", s.context], {}, dir);
+    expect([lint.code, lint.stdout.trim()]).toEqual([0, `${s.context}: ok`]);
     await Bun.write(join(dir, "ticket.md"), SOURCE.replace("would prefer Go", "would prefer Rust"));
-    const stale = await cli(["lint", "ticket.cog.md"], {}, dir);
+    const stale = await cli(["lint", s.context], {}, dir);
     expect(stale.code).toBe(1);
     expect(stale.stdout).toContain("L012");
     expect(stale.stdout).toContain("L013");
+  });
+
+  test("the same input from another directory reuses its folder and refreshes it, keeping ids", async () => {
+    const dir = mkdtempSync(join(tmp, "rerun-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const env = { COGITATE_HOME: join(dir, ".home") };
+    const first = fakeConverter([{ reply: wrap(GOOD) }]);
+    expect((await cli(["context", "ticket.md", "--agent", first.command.join(" ")], { ...first.env, ...env }, dir)).code).toBe(0);
+    const s = stored(dir);
+    const { createdAt } = await Bun.file(s.meta).json();
+    const updated = GOOD.replace(/- ~ \[c2\].*\n/, "");
+    const second = fakeConverter([{ reply: wrap(updated) }]);
+    const sub = mkdtempSync(join(dir, "elsewhere-"));
+    const r = await cli(["context", join(dir, "ticket.md"), "--agent", second.command.join(" ")], { ...second.env, ...env }, sub);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain("updating stored context");
+    expect(r.stdout).toContain("ids added: none; removed: c2");
+    expect(stored(dir).name).toBe(s.name);
+    const prompts = (await second.events()).filter((e) => e.type === "prompt");
+    expect(prompts[1].text).toContain("<existing-document>");
+    expect(prompts[1].text).toContain("would prefer Go");
+    const meta = await Bun.file(s.meta).json();
+    expect(meta.createdAt).toBe(createdAt);
+    expect(meta.updatedAt >= createdAt).toBe(true);
+  });
+
+  test("-o still writes next to the chosen path and leaves the store alone", async () => {
+    const dir = mkdtempSync(join(tmp, "explicit-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
+    const r = await cli(["context", "ticket.md", "-o", "out/ticket.cog.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(parse(await Bun.file(join(dir, "out/ticket.cog.md")).text()).document.meta["source-file"]).toBe("../ticket.md");
+    expect(existsSync(join(dir, ".home"))).toBe(false);
   });
 
   test("shows filtered tool and plan progress on stderr without verbose", async () => {
@@ -531,7 +579,7 @@ describe("convert CLI", () => {
       { sessionUpdate: "plan", entries: [{ content: "Generate document", priority: "high", status: "in_progress" }] },
       { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden thought" } },
     ] }]);
-    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(r.stderr.match(/Read source: working/g)).toHaveLength(1);
     expect(r.stderr).toContain("Read source: completed");
@@ -547,7 +595,7 @@ describe("convert CLI", () => {
     const dir = mkdtempSync(join(tmp, "quiet-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
     const fake = fakeConverter([{ reply: wrap(GOOD), delayMs: 10_200 }]);
-    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(r.stderr.match(/agent working… \(10s elapsed\)/g)).toHaveLength(1);
     expect(r.stderr.trim().endsWith("document passed validation")).toBe(true);
@@ -560,22 +608,25 @@ describe("convert CLI", () => {
     const fake = fakeConverter([{ reply: wrap(GOOD), permission: { kind: "read", title: "Read ticket" }, updates: [
       { sessionUpdate: "tool_call", toolCallId: "a", title: "Read ticket", kind: "read", status: "completed" },
     ] }]);
-    const r = await cli(["convert", "ticket.md", "--verbose", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "ticket.md", "--verbose", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("permission allowed: Read ticket (read)");
     expect(r.stderr).toContain("tool: Read ticket (read)");
     expect(r.stderr).toContain("Read ticket: completed");
   });
 
-  test("agent-fetched sources are saved as a snapshot", async () => {
+  test("agent-fetched sources are saved as a snapshot in the stored folder", async () => {
     const dir = mkdtempSync(join(tmp, "fetch-"));
     const fake = fakeConverter([{ reply: wrap(GOOD) }]);
-    const r = await cli(["convert", "BILL-42", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "BILL-42", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
-    const doc = await Bun.file(join(dir, "BILL-42.cog.md")).text();
-    expect(parse(doc).document.meta).toMatchObject({ source: "BILL-42", "source-file": "BILL-42.source.md" });
-    expect(await Bun.file(join(dir, "BILL-42.source.md")).text()).toBe(SOURCE.trimEnd());
-    const lint = await cli(["lint", "BILL-42.cog.md"], {}, dir);
+    const s = stored(dir);
+    expect(s.name).toMatch(/^BILL-42-[0-9a-f]{8}$/);
+    const doc = await Bun.file(s.context).text();
+    expect(parse(doc).document.meta).toMatchObject({ source: "BILL-42", "source-file": "source.md" });
+    expect(await Bun.file(s.source).text()).toBe(SOURCE.trimEnd());
+    expect(await Bun.file(s.meta).json()).toMatchObject({ input: "BILL-42", identity: "BILL-42" });
+    const lint = await cli(["lint", s.context], {}, dir);
     expect(lint.code).toBe(0);
     const prompts = (await fake.events()).filter((e) => e.type === "prompt");
     expect(prompts[0].text).toContain(`retrieve "BILL-42"`);
@@ -585,49 +636,65 @@ describe("convert CLI", () => {
     const dir = mkdtempSync(join(tmp, "informational-"));
     await Bun.write(join(dir, "reference.md"), INFO_SOURCE);
     const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
-    const r = await cli(["convert", "reference.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "reference.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("source kind: informational");
-    const doc = parse(await Bun.file(join(dir, "reference.cog.md")).text()).document;
+    const s = stored(dir);
+    const doc = parse(await Bun.file(s.context).text()).document;
     expect(doc.meta.kind).toBe("informational");
-    expect(doc.sections.map((s) => s.name)).toEqual(["summary", "facts", "relationships", "inconsistencies"]);
-    const lint = await cli(["lint", "reference.cog.md"], {}, dir);
-    expect([lint.code, lint.stdout.trim()]).toEqual([0, "reference.cog.md: ok"]);
+    expect(doc.sections.map((sec) => sec.name)).toEqual(["summary", "facts", "relationships", "inconsistencies"]);
+    expect((await Bun.file(s.meta).json()).kind).toBe("informational");
+    const lint = await cli(["lint", s.context], {}, dir);
+    expect([lint.code, lint.stdout.trim()]).toEqual([0, `${s.context}: ok`]);
   });
 
   test("informational URL conversion classifies fetched text and saves the classified snapshot", async () => {
     const dir = mkdtempSync(join(tmp, "info-fetch-"));
     const fake = fakeConverter([{ reply: wrap(INFO) }], "informational", INFO_SOURCE);
-    const r = await cli(["convert", "https://example.com/reference", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "https://example.com/reference", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
-    expect(await Bun.file(join(dir, "example.com-reference.source.md")).text()).toBe(INFO_SOURCE.trimEnd());
-    expect(parse(await Bun.file(join(dir, "example.com-reference.cog.md")).text()).document.meta.kind).toBe("informational");
-    expect((await cli(["lint", "example.com-reference.cog.md"], {}, dir)).code).toBe(0);
+    const s = stored(dir);
+    expect(s.name).toMatch(/^example\.com-reference-[0-9a-f]{8}$/);
+    expect(await Bun.file(s.source).text()).toBe(INFO_SOURCE.trimEnd());
+    expect(parse(await Bun.file(s.context).text()).document.meta.kind).toBe("informational");
+    expect((await cli(["lint", s.context], {}, dir)).code).toBe(0);
   });
 
-  test("snapshot names keep dots in derived output names", async () => {
+  test("store keys keep dots, and different inputs with the same name get different folders", async () => {
     const dir = mkdtempSync(join(tmp, "url-"));
     const fake = fakeConverter([{ reply: wrap(GOOD) }]);
-    const r = await cli(["convert", "https://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir);
-    expect(r.code).toBe(0);
-    expect(await Bun.file(join(dir, "example.com-t.md.cog.md")).exists()).toBe(true);
-    expect(await Bun.file(join(dir, "example.com-t.md.source.md")).exists()).toBe(true);
+    expect((await cli(["context", "https://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir)).code).toBe(0);
+    expect((await cli(["context", "http://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir)).code).toBe(0);
+    const names = readdirSync(join(dir, ".home")).sort();
+    expect(names).toHaveLength(2);
+    for (const name of names) expect(name).toMatch(/^example\.com-t\.md-[0-9a-f]{8}$/);
   });
 
-  test("failed conversions exit 1 and keep the last attempt", async () => {
+  test("failed conversions exit 1 and keep the last attempt in the store", async () => {
     const dir = mkdtempSync(join(tmp, "fail-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
     const fake = fakeConverter([{ reply: wrap(INVENTED) }]);
-    const r = await cli(["convert", "ticket.md", "--max-attempts", "2", "--agent", fake.command.join(" ")], fake.env, dir);
+    const r = await cli(["context", "ticket.md", "--max-attempts", "2", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("conversion failed after 2 attempt(s)");
-    expect(r.stderr).toContain("ticket.cog.md.rejected:");
-    expect(await Bun.file(join(dir, "ticket.cog.md")).exists()).toBe(false);
-    expect(await Bun.file(join(dir, "ticket.cog.md.rejected")).exists()).toBe(true);
+    expect(r.stderr).toContain("context.cog.md.rejected:");
+    const s = stored(dir);
+    expect(await Bun.file(s.context).exists()).toBe(false);
+    expect(await Bun.file(`${s.context}.rejected`).exists()).toBe(true);
+  });
+
+  test("the old convert name still works with a notice", async () => {
+    const dir = mkdtempSync(join(tmp, "alias-"));
+    await Bun.write(join(dir, "ticket.md"), SOURCE);
+    const fake = fakeConverter([{ reply: wrap(GOOD) }]);
+    const r = await cli(["convert", "ticket.md", "--agent", fake.command.join(" ")], fake.env, dir);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('"convert" is now "context"');
+    expect(await Bun.file(stored(dir).context).exists()).toBe(true);
   });
 
   test("usage errors exit 2", async () => {
-    const r = await cli(["convert", "missing-file.md"], {});
+    const r = await cli(["context", "missing-file.md"], {});
     expect(r.code).toBe(2);
     expect(r.stderr).toContain("file not found");
   });
