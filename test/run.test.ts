@@ -267,7 +267,9 @@ Summary: completed and verified
 
 describe("recent CLI", () => {
   async function recent(home: string, ...args: string[]) {
-    const proc = Bun.spawn(["bun", CLI, "recent", ...args], { cwd: tmp, env: { ...process.env, COGITATE_HOME: home }, stdout: "pipe", stderr: "pipe" });
+    // Outside the store, so folders print as absolute paths on every platform.
+    const cwd = mkdtempSync(join(tmp, "cwd-"));
+    const proc = Bun.spawn(["bun", CLI, "recent", ...args], { cwd, env: { ...process.env, COGITATE_HOME: home }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     return { stdout, stderr, code };
   }
