@@ -1,7 +1,6 @@
 import { realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import graphRenderJs from "../memory/graph-render.js" with { type: "text" };
 import { hashDocument } from "../canonical";
 import { parse } from "../parse";
 import type { Graph } from "../memory/engine";
@@ -9,9 +8,7 @@ import { filterToProject, searchGraphItems, snapshotGraph, snapshotRevisionItems
 import { enabledMemory, openMemory, projectRoot, recall } from "../memory/memory";
 import { recentEntries } from "../store";
 import { VERSION } from "../version";
-import homeHtml from "./home.html" with { type: "text" };
-
-const HOME = homeHtml.replace("__GRAPH_RENDER_JS__", () => graphRenderJs);
+import { dashboardResponse } from "./dashboard";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body, null, 2) + "\n", { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
@@ -107,9 +104,8 @@ async function preview(kind: string, id: string): Promise<Response> {
 async function route(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
-  if (path === "/") return new Response(HOME, { headers: { "content-type": "text/html; charset=utf-8",
-    "cache-control": "no-store",
-    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'", } });
+  const dashboard = await dashboardResponse(path);
+  if (dashboard) return dashboard;
   if (path === "/api/health") return json({ ok: true, version: VERSION, memory: enabledMemory() !== null });
   if (path === "/api/contexts") return contexts();
   if (path === "/api/graph") {

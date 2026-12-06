@@ -9,10 +9,12 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import pkg from "../package.json";
+import { buildDashboard } from "../src/web/build";
 
 const ROOT = resolve(import.meta.dir, "..");
 const ENTRY = join(ROOT, "src/cli.ts");
 const DIST = join(ROOT, "dist");
+const WEB = join(DIST, "web");
 const STAGE = join(DIST, "stage");
 const RELEASE = join(DIST, "release");
 
@@ -73,6 +75,7 @@ async function compile(target: string | null, outfile: string, extra: string[] =
   const targetArgs = target ? [`--target=${target}`] : [];
   const releaseTarget = target?.replace(/^bun-/, "") ?? "";
   await run([process.execPath, "build", ENTRY, "--compile", "--minify",
+    "--asset", WEB,
     "--define", "COGITATE_COMPILED=true", "--define", `COGITATE_TARGET=${JSON.stringify(releaseTarget)}`,
     ...targetArgs, ...extra, "--outfile", outfile]);
 }
@@ -114,6 +117,8 @@ const version = pkg.version;
 if (releaseTag !== null && releaseTag.replace(/^v/, "") !== version) {
   fail(`release tag "${releaseTag}" does not match package.json version "${version}"; bump the version first`);
 }
+
+await buildDashboard(WEB);
 
 if (targets) await buildRelease(targets, version);
 else {

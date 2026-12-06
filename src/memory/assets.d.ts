@@ -12,7 +12,7 @@ declare module "*/viewer.html" {
   const text: string;
   export default text;
 }
-declare module "*/home.html" {
+declare module "*/web/index.html" {
   const text: string;
   export default text;
 }
