@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cogitate memory graph</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 13px/1.4 -apple-system, "Segoe UI", sans-serif; background: #f8fafc; }
+  svg { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  svg:active { cursor: grabbing; }
+  #panel { position: fixed; top: 12px; left: 12px; background: rgba(255,255,255,.93); border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; max-width: 340px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  #panel h1 { font-size: 13px; margin: 0 0 4px; }
+  #meta { color: #64748b; font-size: 11px; margin-bottom: 8px; }
+  #legend div { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; margin: 2px 0; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .sw.edge { height: 3px; border-radius: 0; }
+  .hint { margin-top: 8px; font-size: 11px; color: #94a3b8; }
+  text { user-select: none; pointer-events: none; }
+</style>
+</head>
+<body>
+<svg id="canvas"></svg>
+<div id="panel">
+  <h1>cogitate memory graph</h1>
+  <div id="meta"></div>
+  <div id="legend"></div>
+  <div class="hint">scroll to zoom &middot; drag background to pan &middot; drag a node to move it &middot; hover for details</div>
+</div>
+<script>const data = __GRAPH_DATA__;</script>
+<script>__GRAPH_RENDER_JS__</script>
+<script>
+"use strict";
+window.mountCogitateGraph(document.getElementById("canvas"), data, {
+  legend: document.getElementById("legend"),
+  meta: document.getElementById("meta"),
+});
+</script>
+</body>
+</html>

@@ -31,7 +31,7 @@ describe("CLI command handling", () => {
       const r = await cli(args);
       expect(r.code).toBe(args.length ? 0 : 2);
       expect(r.stderr).toBe("");
-      for (const command of ["parse", "hash", "lint", "seal", "context", "run", "recent", "update"]) {
+      for (const command of ["parse", "hash", "lint", "seal", "context", "run", "recent", "memory", "server", "update"]) {
         expect(r.stdout).toContain(command);
       }
     }
@@ -44,7 +44,7 @@ describe("CLI command handling", () => {
   });
 
   test("each command has generated help without requiring inputs", async () => {
-    for (const command of ["parse", "hash", "lint", "seal", "context", "convert", "run", "recent", "update"]) {
+    for (const command of ["parse", "hash", "lint", "seal", "context", "convert", "run", "recent", "memory", "server", "update"]) {
       const r = await cli([command, "--help"]);
       expect(r.code).toBe(0);
       expect(r.stderr).toBe("");
@@ -56,6 +56,17 @@ describe("CLI command handling", () => {
     expect(help.stdout).toContain("--read-only");
     expect(help.stdout).toContain("COGITATE_AGENT");
     expect(help.stdout).toContain("--auto medium");
+  });
+
+  test("server status and stop are safe when no server is running", async () => {
+    for (const command of ["status", "stop"]) {
+      expect(await cli(["server", command])).toEqual({
+        code: 0, stdout: "Cogitate server is not running\n", stderr: "",
+      });
+    }
+    const badPort = await cli(["server", "run", "--port", "65536"]);
+    expect(badPort.code).toBe(2);
+    expect(badPort.stderr).toContain("--port must be an integer from 0 to 65535");
   });
 
   test("parse accepts stdin and options before or after the input", async () => {

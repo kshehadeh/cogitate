@@ -25,6 +25,10 @@ import { update } from "./update";
 import { ProgressReporter } from "./progress";
 import { ago, runSummary, type RunRecord } from "./run/summary";
 import { contextHome, displayPath, ensureDir, entryForContext, recentEntries, storeEntry, writeMeta, type StoreEntry } from "./store";
+import { enabledMemory, indexContext, initMemory, openMemory, projectRoot, recall, renderRecall, revisionsOf, type Recall } from "./memory/memory";
+import { renderGraphHtml, snapshotGraph } from "./memory/graph-view";
+
+import { runServer, serverStatus } from "./server/lifecycle";
 
 const DEFAULT_AGENT = "droid exec --output-format acp";
 // droid exec is read-only by default; task execution needs to edit files and run builds.
@@ -41,6 +45,8 @@ interface AgentOptions {
   allowAll?: boolean;
   verbose?: boolean;
   readOnly?: boolean;
+  /** False with --no-memory. */
+  memory: boolean;
 }
 
 interface RecentOptions {
@@ -183,6 +189,41 @@ async function reportConversion(plan: ConversionPlan, result: ConvertResult): Pr
   return 1;
 }
 
+/**
+ * Indexes a validated context under the current project and, when asked, recalls related evidence
+ * from other contexts. Returns null when memory is off or unavailable; never fails the command.
+ */
+async function useMemory(options: AgentOptions, path: string, text: string, log: (line: string) => void, wantRecall: boolean): Promise<Recall | null> {
+  if (!options.memory) return null;
+  try {
+    const store = enabledMemory();
+    if (!store) return null;
+    const project = projectRoot();
+    const graph = await openMemory(store);
+    try {
+      if (indexContext(graph, project, path, text) === "indexed") log(`memory: indexed ${displayPath(path)}`);
+      return wantRecall ? recall(graph, project, path, text) : null;
+    } finally {
+      graph.close();
+    }
+  } catch (e) {
+    log(`memory unavailable (${e instanceof Error ? e.message : String(e)}); continuing without it`);
+    return null;
+  }
+}
+
+/**
+ * Prints recalled evidence to the terminal where no agent turn will receive it:
+ * after a context conversion and when a run stops at an informational context.
+ */
+function showMemory(recalled: Recall | null, log: (line: string) => void): void {
+  if (!recalled) return;
+  if (recalled.items.length === 0) {
+    log("memory: no related evidence from other contexts");
+    return;
+  }
+  process.stdout.write(`\nMemory from other contexts (historical, may be outdated):\n\n${renderRecall(recalled)}\n`);
+}
 async function runContext(input: string, options: AgentOptions): Promise<number> {
   const settings = agentSettings(options);
   const plan = await planConversion(input, options, settings.log);
@@ -208,7 +249,9 @@ async function runContext(input: string, options: AgentOptions): Promise<number>
     progress.close();
     await session.close();
   }
-  return reportConversion(plan, result);
+  const code = await reportConversion(plan, result);
+  if (code === 0) showMemory(await useMemory(options, plan.out, result.document!, settings.log, true), settings.log);
+  return code;
 }
 
 /** Asks questions on the terminal; resolves null once input ends (for example Ctrl-D). */
@@ -262,6 +305,7 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
       return 1;
     }
     if (isInformational(context)) {
+      showMemory(await useMemory(options, input, context, log, true), log);
       process.stdout.write(`${input}: informational context; nothing to execute\n`);
       return 0;
     }
@@ -300,8 +344,24 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
       if (code !== 0) return code;
       context = converted.document!;
       if (isInformational(context)) {
+        showMemory(await useMemory(options, plan.out, context, log, true), log);
         process.stdout.write(`${displayPath(plan.out)}: informational context; nothing to execute\n`);
         return 0;
+      }
+    }
+    const recalled = await useMemory(options, plan?.out ?? input, context!, log, true);
+    const memory = recalled ? revisionsOf(recalled).map(({ revision, items }) => ({
+      project: revision.project,
+      path: revision.path,
+      hash: revision.hash,
+      items: items.map((i) => i.ref ?? `line ${i.line}`),
+    })) : [];
+    if (recalled && memory.length === 0) log("memory: no related evidence from other contexts");
+    if (memory.length) {
+      log(`memory: supplying ${recalled!.items.length} item(s) from ${memory.length} other context(s)`);
+      for (const m of memory) {
+        const origin = m.project === recalled!.project ? "" : ` (from ${displayPath(m.project)})`;
+        log(`  ${displayPath(m.path)}${origin} sha256:${m.hash.slice(0, 12)}: ${m.items.join(", ")}`);
       }
     }
     const runEntry = plan?.entry ?? entryForContext(input) ?? storeEntry(input, await Bun.file(input).exists());
@@ -318,6 +378,7 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
       steps: [],
       verification: null,
       questions: [],
+      ...(memory.length ? { memory } : {}),
       problem: null,
     };
     await ensureDir(runEntry.runs);
@@ -334,6 +395,7 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
     result = await runTask({
       session,
       context: context!,
+      memory: memory.length ? renderRecall(recalled!) : undefined,
       ask: async (questions) => {
         progress.close();
         const answers = await terminal.ask(questions);
@@ -391,6 +453,71 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
   return result.ok ? 0 : 1;
 }
 
+async function runMemoryGraph(options: { items?: boolean; terms?: boolean; collapse?: boolean; output?: string }): Promise<number> {
+  const store = enabledMemory();
+  if (!store) {
+    process.stderr.write("cogitate: memory is not enabled; run cogitate memory init\n");
+    return 1;
+  }
+  let snapshot;
+  try {
+    const graph = await openMemory(store);
+    try {
+      // Small graphs are readable with every item drawn; large ones start from the overview.
+      const items = Boolean(options.items || options.terms) ||
+        (!options.collapse && Number(graph.query("MATCH (i:Item) RETURN count(*) AS n")[0]!.n) <= 150);
+      snapshot = snapshotGraph(graph, { items, terms: Boolean(options.terms) });
+    } finally {
+      graph.close();
+    }
+  } catch (e) {
+    process.stderr.write(`cogitate: memory unavailable: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+  const html = renderGraphHtml(snapshot);
+  if (options.output === "-") {
+    process.stdout.write(html);
+    return 0;
+  }
+  const out = resolve(options.output ?? join(store.dir, "graph.html"));
+  await Bun.write(out, html);
+  process.stdout.write(`graph view: ${displayPath(out)} (${snapshot.nodes.length} nodes, ${snapshot.edges.length} edges)\n`);
+  return 0;
+}
+async function runMemoryInit(): Promise<number> {
+  const { store, created } = await initMemory();
+  process.stdout.write(`memory ${created ? "enabled" : "already enabled"} for all projects\n`);
+  process.stdout.write(`graph: ${displayPath(store.graph)}\n`);
+  return 0;
+}
+
+async function runMemoryExplain(file: string): Promise<number> {
+  const text = await read(file);
+  const store = enabledMemory();
+  if (!store) {
+    process.stderr.write("cogitate: memory is not enabled; run cogitate memory init\n");
+    return 1;
+  }
+  let found: Recall;
+  try {
+    const graph = await openMemory(store);
+    try {
+      found = recall(graph, projectRoot(), resolve(file), text);
+    } finally {
+      graph.close();
+    }
+  } catch (e) {
+    process.stderr.write(`cogitate: memory unavailable: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+  if (found.items.length === 0) {
+    process.stdout.write(`${file}: no related evidence from other contexts\n`);
+    return 0;
+  }
+  process.stdout.write(renderRecall(found) + "\n");
+  return 0;
+}
+
 async function runRecent(options: RecentOptions): Promise<number> {
   const entries = (await recentEntries()).slice(0, options.limit);
   if (options.json) {
@@ -418,6 +545,7 @@ function addAgentOptions(command: Command, defaultAgent: string): Command {
     .option("--max-attempts <n>", "Validation/repair attempts", positiveInteger, 3)
     .option("--timeout <seconds>", "Per-turn agent timeout", positiveSeconds, 600)
     .option("--allow-all", "Approve all tool calls during context preparation and task assessment")
+    .option("--no-memory", "Neither index nor recall memory for this invocation")
     .option("--verbose", "Log agent tool calls and permissions");
 }
 
@@ -522,6 +650,38 @@ Each run is recorded in the folder's runs/ directory and ends with a summary.
     DEFAULT_RUN_AGENT,
   ).option("--read-only", "Keep read-only approvals during execution (default: approve all tool calls)")
     .action(async (input: string, options: AgentOptions) => { code = await runRun(input, options); });
+
+  const memory = program.command("memory").description("Memory: evidence from other contexts, recalled before a run plans")
+    .addHelpText("after", `
+Memory is off until enabled once with memory init; then it applies to every project.
+context and run index each validated context under its project (the Git root, or
+the current directory). Before planning, run recalls items from other contexts that
+share identifiers with the task: this project's first, then other projects', each
+labeled and shown to the agent as separate evidence. context, and a run that stops at an
+informational context, print the same evidence to the terminal instead. memory graph draws the graph as an
+interactive HTML page. Use --no-memory to skip it.`);
+  memory.command("init").description("Enable memory for all projects")
+    .action(async () => { code = await runMemoryInit(); });
+  memory.command("explain").description("Show what run would recall for a context document")
+    .argument("<file.cog.md>", "Context document")
+    .action(async (file: string) => { code = await runMemoryExplain(file); });
+  memory.command("graph").description("Write an interactive HTML view of the memory graph")
+    .option("--items", "Include a node for every item (default for small graphs)")
+    .option("--terms", "Include shared-identifier nodes (implies --items)")
+    .option("--collapse", "Draw only projects and documents, whatever the size")
+    .option("-o, --output <file>", "Write here instead of <memory>/graph.html; use - for stdout")
+    .action(async (options: { items?: boolean; terms?: boolean; collapse?: boolean; output?: string }) => { code = await runMemoryGraph(options); });
+
+  const server = program.command("server").description("Serve the local memory dashboard and API");
+  server.command("run").description("Start the server in the background")
+    .option("--port <number>", "Loopback port (0 chooses a free port)", "4837")
+    .option("--foreground", "Keep the server attached to this terminal")
+    .action(async ({ port, foreground }: { port: string; foreground?: boolean }) => {
+      if (!/^\d+$/.test(port) || Number(port) > 65535) throw new UsageError("--port must be an integer from 0 to 65535");
+      await runServer(Number(port), Boolean(foreground), import.meta.path);
+    });
+  server.command("status").description("Show whether the server is running").action(() => serverStatus(false));
+  server.command("stop").description("Stop the background server").action(() => serverStatus(true));
 
   if (argv.length === 0) {
     program.outputHelp();

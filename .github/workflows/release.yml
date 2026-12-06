@@ -75,9 +75,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux-x64, archive: tar.gz, exe: cogitate }
-          - { os: ubuntu-24.04-arm, target: linux-arm64, archive: tar.gz, exe: cogitate }
+          - { os: ubuntu-latest, target: linux-x64, archive: tar.gz, exe: cogitate, musl: linux-x64-musl }
+          - { os: ubuntu-24.04-arm, target: linux-arm64, archive: tar.gz, exe: cogitate, musl: linux-arm64-musl }
           - { os: macos-latest, target: darwin-arm64, archive: tar.gz, exe: cogitate }
+          - { os: macos-15-intel, target: darwin-x64, archive: tar.gz, exe: cogitate }
           - { os: windows-latest, target: windows-x64, archive: zip, exe: cogitate.exe }
     defaults:
       run:
@@ -107,13 +108,15 @@ jobs:
           test "$out" = "cogitate ${TAG#v}"
           "$BIN" lint examples/*.cog.md examples/converted/*.cog.md
           if "$BIN" lint examples/invalid/broken.cog.md; then echo "expected lint to fail"; exit 1; fi
+      - name: Recall project memory across processes
+        run: sh scripts/smoke-memory.sh "$BIN"
       - name: Run the musl binary in Alpine
-        if: matrix.target == 'linux-x64'
+        if: matrix.musl
         run: |
-          name="cogitate-${TAG}-linux-x64-musl"
+          name="cogitate-${TAG}-${{ matrix.musl }}"
           tar -xzf "release/${name}.tar.gz"
           docker run --rm -v "$PWD:/w" -w /w alpine:3 sh -c \
-            "apk add --no-cache libstdc++ libgcc >/dev/null && ./${name}/cogitate --version && ./${name}/cogitate lint examples/minimal.cog.md"
+            "apk add --no-cache libstdc++ libgcc >/dev/null && ./${name}/cogitate --version && ./${name}/cogitate lint examples/minimal.cog.md && sh scripts/smoke-memory.sh ./${name}/cogitate"
 
   publish:
     name: Publish release

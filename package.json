@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",
+    "@ladybugdb/wasm-core": "0.23.1",
     "commander": "^14"
   }
 }

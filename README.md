@@ -140,6 +140,8 @@ input plus a short hash of it, so similar inputs never collide:
     context.cog.md.rejected   # last attempt, if conversion failed
     input.json                # input, identity, kind, created/updated times
     runs/<timestamp>.json     # one record per cogitate run
+  memory/                     # shared memory graph, after cogitate memory init
+  engine/                     # unpacked graph engine used by memory
 ```
 
 A ticket key or URL is keyed on the text you typed. A local file is keyed on
@@ -208,6 +210,90 @@ When a run ends, for any outcome, cogitate prints a short summary: the outcome,
 the task and its size, what was done, anything blocked or not reached, how many
 questions you answered, the verification result, the elapsed time, and the
 paths of the context and the run record.
+
+### Project memory
+
+Memory lets a run see what other contexts already established, in this project
+and in your other projects. It is off until you enable it once:
+
+```sh
+cogitate memory init                    # enable memory for all projects
+cogitate memory explain task.cog.md     # show what run would recall for it
+cogitate memory graph                   # write an interactive HTML view of the graph
+cogitate run task.cog.md --no-memory    # skip memory for one invocation
+```
+
+Once enabled, `context` and `run` index every validated context, including
+informational ones that never execute, along with the project it belongs to
+(the Git root, or the current directory outside Git). Rejected conversions,
+run transcripts, and your answers are never indexed. Re-indexing an updated
+context replaces its previous revision, so superseded items are no longer
+recalled.
+
+Before a run plans, cogitate looks for items in *other* contexts that share a
+distinctive identifier with the task (a snake_case or camelCase name, a file
+path, a ticket key, or anything in backticks), then follows their `[id]`
+references in both directions. A fact that mentions `user_name` therefore
+also brings the decision that cites it. Items from this project rank first;
+items from other projects fill the remaining slots and are labeled with their
+project. Each item is cited with its document, revision hash, capture date,
+section, line, and why it matched. With no shared identifier, nothing is
+recalled.
+
+After a successful `context` conversion, and when a `run` stops at an
+informational context, cogitate prints the same brief to the terminal. For a
+task run, the agent receives this brief as a separately labeled section of
+the assessment prompt, never inside the context document or the conversion
+prompt, so the document's hash is unchanged. The brief says the items are
+historical, may be outdated, and authorize nothing; tool permissions are the
+same with or without memory. The run log and the run record list the
+revisions and items that were supplied, including their projects. If memory
+can't be opened (for example while another cogitate process is still using it
+after five seconds), cogitate warns and continues without it.
+
+Memory is one graph for every project, stored in
+`~/.cogitate/memory/graph.lbug`, an embedded
+[LadybugDB](https://ladybugdb.com) graph database. Its engine ships inside the
+binary and is unpacked once to `~/.cogitate/engine/`.
+
+`cogitate memory graph` writes a self-contained HTML page (by default
+`~/.cogitate/memory/graph.html`; `-o -` prints it) that needs no network or
+other tools: projects and their indexed context revisions, linked where they
+share identifiers, with pan, zoom, and hover details. Small graphs (up to 150
+items) also draw every item by default, colored by section. `--collapse`
+forces the overview, `--items` forces item detail on a large graph, and
+`--terms` adds the shared identifiers themselves.
+### Local memory server
+
+```sh
+cogitate server run                  # background server at http://127.0.0.1:4837
+cogitate server status               # show its URL and PID
+cogitate server stop
+```
+
+Open the URL printed by `server run` to see recent contexts and the collapsed
+memory graph. Click a revision to expand its items, select a project to scope
+the view, or search the text of indexed items. Double-click a revision or item
+to read its Markdown in a dialog. With the node focused, Enter opens the preview
+and Space expands or collapses a revision. Click a search result to focus
+that item in the graph. Refresh to pick up newly indexed contexts.
+
+Use `--port 0` to choose a free port or `--foreground` to keep the server
+attached to the terminal. Background output goes to `server.log` under
+`$COGITATE_HOME` (defaults to `~/.cogitate`). The server listens on loopback.
+Enable memory with `cogitate memory init` to use the graph and recall endpoints.
+
+The local read API returns JSON:
+
+| GET endpoint | Result |
+| --- | --- |
+| `/api/health` | Server version and whether memory is enabled |
+| `/api/contexts` | Recent stored contexts and their indexed revision IDs |
+| `/api/graph` | Nodes and edges, with optional `project` (absolute project root) and `detail` (`collapsed`, `items`, or `terms`) |
+| `/api/revision/<id>/items` | Items and edges for a URL-encoded revision ID, with optional `terms=true` |
+| `/api/preview?kind=...&id=...` | Rendered Markdown for an indexed revision or item |
+| `/api/search?q=...` | Up to 50 matching items, with optional `project` |
+| `/api/recall?path=...` | Related evidence for a local `.cog.md` file. Use an absolute path. Optional `cwd` chooses the project for recall ranking. |
 
 ### Recent cogitations
 
@@ -283,8 +369,9 @@ When `package.json` changes and no `vX.Y.Z` release exists yet, the workflow:
 
 1. runs the checks and builds every target (linux-x64, linux-arm64,
    linux-x64-musl, linux-arm64-musl, darwin-x64, darwin-arm64, windows-x64),
-2. smoke-tests the binaries on Linux (x64 and arm64), macOS arm64, Windows, and
-   Alpine (musl),
+2. smoke-tests the binaries on Linux (x64 and arm64), macOS (arm64 and x64),
+   Windows, and Alpine (musl, x64 and arm64), including a project memory
+   round trip across processes ([scripts/smoke-memory.sh](scripts/smoke-memory.sh)),
 3. creates the `vX.Y.Z` tag and release, with generated notes, and attaches
    the archives and `SHA256SUMS.txt`.
 

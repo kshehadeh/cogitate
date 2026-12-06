@@ -12,6 +12,8 @@ export interface RunRecord {
   steps: StepResult[];
   verification: StepResult | null;
   questions: { step: string; question: string; answer: string }[];
+  /** Revisions and items recalled from memory and shown to the agent, if any. */
+  memory?: { project: string; path: string; hash: string; items: string[] }[];
   problem: string | null;
 }
 

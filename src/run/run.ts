@@ -30,6 +30,8 @@ export interface RunOptions {
   session: AgentSession;
   /** Text of a task-oriented Cogitate document. */
   context: string;
+  /** Evidence recalled from other contexts, shown to the agent separately from the document. */
+  memory?: string;
   /** Answers blocking agent questions in order. Return null to abort the run. */
   ask: (questions: string[]) => Promise<string[] | null>;
   /** Called after assessment, before any step that may change the workspace. */
@@ -118,7 +120,7 @@ export async function runTask(opts: RunOptions): Promise<RunResult> {
   const result: RunResult = { ok: false, plan: null, steps: [], verification: null, problem: null };
   try {
     opts.onPhase?.({ phase: "assess" });
-    const plan = await step(assessPrompt(opts.context), parsePlan);
+    const plan = await step(assessPrompt(opts.context, opts.memory), parsePlan);
     result.plan = plan;
     opts.onPhase?.({ phase: "planned", plan });
     await opts.beforeExecute?.(plan);
