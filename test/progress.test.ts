@@ -1,8 +1,30 @@
 import { describe, expect, test } from "bun:test";
-import { ProgressReporter } from "../src/progress";
+import { BatchProgressReporter, ProgressReporter } from "../src/progress";
 import type { AgentProgress } from "../src/index";
 
 describe("concise progress", () => {
+  test("interactive batch progress redraws one line and resets the elapsed time", () => {
+    const writes: string[] = [];
+    let now = 0;
+    const stream = { columns: 100, write: (chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; } };
+    const reporter = new BatchProgressReporter(stream, () => now);
+    try {
+      reporter.batch("Analyzing algorithm.ts:38–80", 1, 2);
+      now = 65_300;
+      reporter.waiting("agent working");
+      reporter.note(() => stream.write("warning\n"));
+      reporter.batch("Connecting findings: Resolve dependencies", 2, 2);
+    } finally {
+      reporter.close();
+    }
+    expect(writes[0]).toStartWith("\r\x1b[2K");
+    expect(writes[1]).toContain("Analyzing algorithm.ts:38–80 (1/2 · 1m 5s · agent working)");
+    expect(writes[1]).not.toContain("\n");
+    expect(writes.slice(2, 4)).toEqual(["\r\x1b[2K", "warning\n"]);
+    expect(writes.at(-2)).toContain("Connecting findings: Resolve dependencies (2/2 · 0s)");
+    expect(writes.at(-1)).toBe("\r\x1b[2K");
+  });
+
   test("merges visible lifecycle noise and keeps overlapping calls separate", () => {
     const lines: string[] = [];
     const reporter = new ProgressReporter((line) => lines.push(line));
@@ -87,5 +109,22 @@ describe("concise progress", () => {
     const count = lines.length;
     await Bun.sleep(30);
     expect(lines).toHaveLength(count);
+  });
+
+  test("shows whether a quiet agent is starting or responding", () => {
+    let now = 0;
+    const lines: string[] = [];
+    const reporter = new ProgressReporter((line) => lines.push(line), 10_000, () => now);
+    try {
+      reporter.start("starting ACP agent");
+      now = 10_000;
+      reporter.tick();
+      reporter.handle({ type: "turn_started" });
+      now = 20_000;
+      reporter.tick();
+      expect(lines).toEqual(["starting ACP agent… (10s elapsed)", "agent working… (10s elapsed)"]);
+    } finally {
+      reporter.close();
+    }
   });
 });

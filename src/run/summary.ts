@@ -1,5 +1,5 @@
 import { displayPath } from "../store";
-import type { StepResult, TaskPlan } from "./run";
+import type { StepResult, TaskPlan, TaskType } from "./run";
 
 export interface RunRecord {
   input: string;
@@ -8,7 +8,9 @@ export interface RunRecord {
   startedAt: string;
   updatedAt: string;
   status: "running" | "completed" | "blocked" | "failed" | "aborted";
+  taskType?: TaskType;
   plan: TaskPlan | null;
+  deliverablePath?: string;
   steps: StepResult[];
   verification: StepResult | null;
   questions: { step: string; question: string; answer: string }[];
@@ -37,6 +39,7 @@ export function runSummary(r: RunRecord, recordPath: string): string {
   const indent = (text: string) => text.trim().replace(/\n/g, "\n      ");
   const item = (title: string, summary: string) => `    - ${title}${summary ? `: ${indent(summary)}` : ""}`;
   const lines = ["", `Summary: ${OUTCOME[r.status]}`];
+  if (r.taskType) lines.push(`  Type: ${r.taskType}`);
   if (r.plan) {
     const size = r.plan.size === "small" ? "small task" : `large task, ${r.plan.subtasks.length} subtasks`;
     lines.push(`  Task: ${r.plan.summary} (${size})`);
@@ -53,6 +56,7 @@ export function runSummary(r: RunRecord, recordPath: string): string {
   if (r.questions.length) lines.push(`  Questions answered: ${r.questions.length}`);
   if (r.verification) lines.push(`  Verification: ${r.verification.status === "done" ? "passed" : "found unfinished work"}${r.verification.summary ? `: ${indent(r.verification.summary)}` : ""}`);
   if (r.problem && r.status !== "completed" && !blocked.length && r.verification?.status !== "blocked") lines.push(`  Problem: ${r.problem}`);
+  if (r.deliverablePath) lines.push(`  Deliverable: ${displayPath(r.deliverablePath)}`);
   lines.push(
     `  Time: ${duration(Date.parse(r.updatedAt) - Date.parse(r.startedAt))}`,
     `  Context: ${displayPath(r.context)}`,

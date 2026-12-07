@@ -13,7 +13,7 @@ type GraphSession = {
   requests: AbortController;
 };
 
-const edgeKey = (edge: GraphViewEdge) => JSON.stringify([edge.kind, edge.from, edge.to]);
+const edgeKey = (edge: GraphViewEdge) => JSON.stringify([edge.kind, edge.from, edge.to, edge.label]);
 
 export function useMemoryGraph(project: string, terms: boolean, refresh: number, onError: (message: string) => void) {
   const current = useRef<GraphSession | null>(null);

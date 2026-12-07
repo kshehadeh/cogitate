@@ -1,11 +1,13 @@
-import { closeSync, existsSync, openSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { hashDocument } from "../canonical";
 import { parse } from "../parse";
 import { contextHome, displayPath } from "../store";
 import type { Block, CogDocument } from "../types";
 import { openGraph, type Graph, type Row } from "./engine";
+import { FOLDER_SCHEMA, LOCATION_FIELDS, searchFolderMap, sourceCitation, sourceLocation, type SourceLocation } from "./folder-map";
+import { mapWords, type MapLink } from "./folder-build";
 
 /** The single memory graph shared by every project. Enabled once by `cogitate memory init`. */
 export interface MemoryStore {
@@ -41,7 +43,9 @@ export interface RecalledItem {
   /** Identifiers this item shares with the current context. */
   matched: string[];
   /** How a linked item connects to a matched one. */
-  link: { relation: "cites" | "cited by"; ref: string } | null;
+  link: { relation: "cites" | "cited by"; ref: string } |
+    { relation: MapLink["kind"]; ref: string; direction: "incoming" | "outgoing"; location: SourceLocation } | null;
+  location?: SourceLocation;
   /** False for items recalled from another project. */
   local: boolean;
   revision: RecalledRevision;
@@ -90,6 +94,7 @@ const SCHEMA = [
   "CREATE REL TABLE IF NOT EXISTS CONTAINS(FROM Revision TO Item)",
   "CREATE REL TABLE IF NOT EXISTS REFERS_TO(FROM Item TO Item)",
   "CREATE REL TABLE IF NOT EXISTS MENTIONS(FROM Item TO Term)",
+  ...FOLDER_SCHEMA,
 ];
 
 /** Enables memory for every project. Returns created: false when it already was. */
@@ -106,15 +111,31 @@ export async function initMemory(): Promise<{ store: MemoryStore; created: boole
 }
 
 const LOCK_WAIT_MS = 5000;
-/** Memory is held for well under a second; an older lock was left by a process that died. */
+/** Grace period for locks from older versions that did not record the owner. */
 const LOCK_STALE_MS = 60_000;
+
+function staleLock(path: string): boolean {
+  const owner = Number(readFileSync(path, "utf8"));
+  if (!Number.isSafeInteger(owner) || owner <= 0) return Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS;
+  try {
+    process.kill(owner, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
 
 /** The engine does not lock its file against other processes, so cogitate does. */
 async function lock(path: string): Promise<() => void> {
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     try {
-      closeSync(openSync(path, "wx"));
+      const fd = openSync(path, "wx");
+      try {
+        writeFileSync(fd, String(process.pid));
+      } finally {
+        closeSync(fd);
+      }
       return () => {
         try {
           unlinkSync(path);
@@ -126,7 +147,8 @@ async function lock(path: string): Promise<() => void> {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
     try {
-      if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) unlinkSync(path);
+      // An older build may still be publishing a large map.
+      if (staleLock(path)) unlinkSync(path);
     } catch {
       // Released meanwhile.
     }
@@ -298,7 +320,7 @@ export function indexContext(graph: Graph, project: string, path: string, text: 
 
 const ITEM_FIELDS =
   "i.id AS id, i.ref AS ref, i.section AS section, i.text AS text, i.marker AS marker, i.quote AS quote, i.inferred AS inferred, i.line AS line, " +
-  "r.project AS project, r.doc AS path, r.hash AS hash, r.kind AS kind, r.scope AS scope, r.source AS source, r.capturedAt AS capturedAt";
+  "r.project AS project, r.doc AS documentPath, r.hash AS hash, r.kind AS kind, r.scope AS scope, r.source AS source, r.capturedAt AS capturedAt";
 
 function toItem(row: Row, project: string, matched: string[], link: RecalledItem["link"]): RecalledItem {
   return {
@@ -314,7 +336,7 @@ function toItem(row: Row, project: string, matched: string[], link: RecalledItem
     local: row.project === project,
     revision: {
       project: row.project as string,
-      path: row.path as string,
+      path: row.documentPath as string,
       hash: row.hash as string,
       kind: row.kind as string,
       scope: row.scope as string,
@@ -324,6 +346,107 @@ function toItem(row: Row, project: string, matched: string[], link: RecalledItem
   };
 }
 
+/** Rank question matches across both kinds of memory, then bring in one hop of explicit evidence. */
+export function retrieveForQuestion(graph: Graph, project: string, question: string, allProjects = false): RecalledItem[] {
+  const words = new Set(mapWords(question.replace(/\b(?:did|why|tell|me)\b/gi, " ")));
+  const identifiers = distinctiveTerms(question);
+  if (!words.size && !identifiers.length) return [];
+
+  const rows = graph.query(
+    `MATCH (r:Revision)-[:CONTAINS]->(i:Item)
+     OPTIONAL MATCH (loc:MapLocation) WHERE loc.id = i.id
+     WITH r, i, loc
+     WHERE $allProjects OR r.project = $project
+       OR (loc.id IS NOT NULL AND starts_with($project, loc.root + $sep))
+     RETURN ${ITEM_FIELDS}, ${LOCATION_FIELDS}`,
+    { allProjects, project, sep },
+  );
+  const frequency = new Map<string, number>();
+  const candidates = rows.map((row) => {
+    const path = row.documentPath as string;
+    const title = row.root ? (row.text as string).split(" — ", 1)[0] : row.scope;
+    // The source path for a mapped finding is separate from its revision's component path.
+    const location = sourceLocation(row);
+    const heading = `${title ?? ""} ${row.ref ?? ""} ${basename(path)} ${location?.path ?? ""}`;
+    const text = `${row.text} ${row.quote} ${heading}`;
+    const headingWords = new Set(mapWords(heading));
+    const matched = mapWords(text).filter((word) => words.has(word));
+    for (const word of matched) frequency.set(word, (frequency.get(word) ?? 0) + 1);
+    const relativePath = path.startsWith(`${row.project}${sep}`) ? path.slice(String(row.project).length + 1) : path;
+    const storedIdentifiers = identifiers.length ? new Set(distinctiveTerms(`${text} ${path} ${relativePath}`)) : null;
+    const exact = identifiers.filter((term) => storedIdentifiers?.has(term));
+    return { row, headingWords, matched, exact };
+  }).filter(({ matched, exact }) => matched.length || exact.length);
+
+  const ranked = candidates.map(({ row, headingWords, matched, exact }) => ({
+    row,
+    matched: [...new Set([...exact, ...matched])],
+    score: exact.length * 5 + matched.reduce((score, word) =>
+      score + (headingWords.has(word) ? 1.8 : 1) * (1 + Math.log((rows.length + 1) / frequency.get(word)!)), 0),
+  })).sort((a, b) =>
+    b.score - a.score ||
+    Number(b.row.project === project) - Number(a.row.project === project) ||
+    String(b.row.capturedAt).localeCompare(String(a.row.capturedAt)) ||
+    String(a.row.id).localeCompare(String(b.row.id)));
+
+  const items: RecalledItem[] = [];
+  const seeds: string[] = [];
+  const seen = new Set<string>();
+  const add = (row: Row, matched: string[], link: RecalledItem["link"]): boolean => {
+    if (items.length >= MAX_ITEMS) return false;
+    const location = sourceLocation(row);
+    const key = JSON.stringify([location ? join(location.root, location.path) : row.documentPath, row.line, location?.end, row.text]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    const item = toItem(row, project, matched, link);
+    if (location) item.location = location;
+    items.push(item);
+    return true;
+  };
+
+  for (const { row, matched } of ranked) {
+    if (seeds.length >= MAX_SEEDS) break;
+    if (add(row, matched, null)) seeds.push(row.id as string);
+  }
+  if (!seeds.length) return items;
+
+  const byId = new Map(rows.map((row) => [row.id as string, row]));
+  for (const relation of ["REFERS_TO", "MAP_LINK"] as const) {
+    const mapFields = relation === "MAP_LINK" ? ", e.kind AS kind, e.evidence AS evidence" : "";
+    const edges = graph.query(
+      `MATCH (a:Item)-[e:${relation}]->(b:Item)
+       WHERE a.id IN $seeds OR b.id IN $seeds
+       RETURN a.id AS origin, b.id AS target${mapFields} ORDER BY a.id, b.id${relation === "MAP_LINK" ? ", e.kind" : ""}`,
+      { seeds },
+    );
+    for (const seed of seeds) {
+      const row = byId.get(seed)!;
+      const seedLocation = sourceLocation(row);
+      let added = 0;
+      for (const edge of edges) {
+        if (added >= 2 || items.length >= MAX_ITEMS) break;
+        if (edge.origin !== seed && edge.target !== seed) continue;
+        const outgoing = edge.origin === seed;
+        const other = byId.get((outgoing ? edge.target : edge.origin) as string);
+        if (!other) continue;
+        const evidence = byId.get(edge.evidence as string);
+        const evidenceLocation = evidence && sourceLocation(evidence);
+        if (relation === "MAP_LINK" && (!seedLocation || !evidenceLocation)) continue;
+        const link: RecalledItem["link"] = seedLocation && evidenceLocation ? {
+          relation: edge.kind as MapLink["kind"], ref: sourceCitation(seedLocation),
+          direction: outgoing ? "outgoing" : "incoming", location: evidenceLocation,
+        } : { relation: outgoing ? "cited by" : "cites", ref: (row.ref as string) || `line ${row.line}` };
+        if (add(other, [], link)) added++;
+      }
+    }
+  }
+  for (const { row, matched } of ranked) {
+    if (items.length >= MAX_ITEMS) break;
+    add(row, matched, null);
+  }
+  return items;
+}
+
 /**
  * Items from other documents that share distinctive identifiers with this one, plus the items they
  * are explicitly linked to. Matches from `project` come first; other projects fill the remaining
@@ -331,8 +454,15 @@ function toItem(row: Row, project: string, matched: string[], link: RecalledItem
  */
 export function recall(graph: Graph, project: string, path: string, text: string): Recall {
   const doc = existsSync(path) ? realpathSync(path) : path;
-  const terms = [...new Set(flatten(parse(text).document).flatMap((i) => distinctiveTerms(i.text)))];
-  if (terms.length === 0) return { project, items: [] };
+  const items = flatten(parse(text).document);
+  const task = items.filter((i) => i.section === "goal" || i.section === "tasks").map((i) => i.text).join(" ");
+  const mapped = searchFolderMap(graph, project, task || items.map((i) => i.text).join(" ")).map((hit) => hit.item);
+  const terms = [...new Set(items.flatMap((i) => distinctiveTerms(i.text)))];
+  return { project, items: [...mapped, ...recallContexts(graph, project, doc, terms, MAX_ITEMS - mapped.length)] };
+}
+
+function recallContexts(graph: Graph, project: string, doc: string, terms: string[], limit: number): RecalledItem[] {
+  if (terms.length === 0) return [];
 
   const hits = graph.query(
     "MATCH (t:Term)<-[:MENTIONS]-(i:Item) WHERE t.name IN $terms RETURN t.name AS term, i.id AS id, i.doc AS doc, i.project AS project",
@@ -350,7 +480,7 @@ export function recall(graph: Graph, project: string, path: string, text: string
     list.push(h.term as string);
     matches.set(h.id as string, list);
   }
-  if (matches.size === 0) return { project, items: [] };
+  if (matches.size === 0) return [];
 
   const fetch = (id: string) => graph.query(`MATCH (r:Revision)-[:CONTAINS]->(i:Item {id: $id}) RETURN ${ITEM_FIELDS}`, { id })[0];
   const seeds = [...matches.entries()]
@@ -366,7 +496,7 @@ export function recall(graph: Graph, project: string, path: string, text: string
   const seen = new Set<string>();
   const items: RecalledItem[] = [];
   const add = (row: Row, matched: string[], link: RecalledItem["link"]) => {
-    if (items.length >= MAX_ITEMS || seen.has(row.id as string)) return;
+    if (items.length >= limit || seen.has(row.id as string)) return;
     seen.add(row.id as string);
     items.push(toItem(row, project, matched, link));
   };
@@ -389,7 +519,7 @@ export function recall(graph: Graph, project: string, path: string, text: string
       for (const row of linked(c.id as string, true)) add(row, [], { relation: "cited by", ref: label(c) });
     }
   }
-  return { project, items };
+  return items;
 }
 
 const MARKERS: Record<string, string> = { must: "! ", prefer: "~ ", uncertain: "? " };
@@ -410,13 +540,18 @@ export function revisionsOf(r: Recall): { revision: RecalledRevision; local: boo
 export function renderRecall(r: Recall): string {
   const out: string[] = [];
   for (const { revision, local, items } of revisionsOf(r)) {
-    const origin = local ? "this project" : `another project: ${displayPath(revision.project)}`;
+    const origin = items[0]?.location ? `mapped folder: ${displayPath(items[0].location.root)}` :
+      local ? "this project" : `another project: ${displayPath(revision.project)}`;
     const about = [revision.kind, revision.scope && `scope: ${revision.scope}`, revision.source && `source: ${revision.source}`].filter(Boolean).join("; ");
     out.push(`### ${displayPath(revision.path)} (${origin}; revision sha256:${revision.hash.slice(0, 12)}, captured ${revision.capturedAt.slice(0, 10)}${about ? `; ${about}` : ""})`);
     for (const i of items) {
-      const why = i.link ? `${i.link.relation} ${i.link.ref}` : `shares ${i.matched.map((m) => `\`${m}\``).join(", ")}`;
+      const matches = i.matched.map((m) => `\`${m}\``).join(", ");
+      const why = i.link && "direction" in i.link
+        ? `${i.link.direction === "outgoing" ? `${i.link.ref} → ${i.link.relation} → here` : `here → ${i.link.relation} → ${i.link.ref}`}; evidence: ${sourceCitation(i.link.location)}`
+        : i.link ? `${i.link.relation} ${i.link.ref}` : i.location ? `matched ${matches}` : `shares ${matches}`;
       const provenance = i.quote ? `; quoted: "${i.quote}"` : i.inferred ? "; inferred" : "";
-      out.push(`- ${MARKERS[i.marker] ?? ""}${i.ref ? `[${i.ref}] ` : ""}${i.text.replace(/\s+/g, " ")} (${i.section}, line ${i.line}; ${why}${provenance})`);
+      const at = i.location ? sourceCitation(i.location) : `line ${i.line}`;
+      out.push(`- ${MARKERS[i.marker] ?? ""}${i.ref ? `[${i.ref}] ` : ""}${i.text.replace(/\s+/g, " ")} (${i.section}, ${at}; ${why}${provenance})`);
     }
     out.push("");
   }

@@ -32,7 +32,7 @@ const KIND_TAG = "cogitate-kind";
 export function classificationPrompt(source: PromptSource): string {
   return [
     "First classify the source by its primary purpose, before converting or summarizing it.",
-    `Task-oriented sources ask for work, a change, a deliverable, or a resolution: look for an intended outcome, actionable requests, acceptance criteria, deadlines, or blockers.
+    `Task-oriented sources ask for work, a change, a deliverable, or a resolution: look for an intended outcome, actionable requests, acceptance criteria, deadlines, or blockers. A request to investigate a question or produce a design is task-oriented.
 Informational sources explain, describe, report, or document a subject: look for observations, definitions, evidence, background, and relationships between claims.
 Use context clues from the whole source, not its filename, URL, ticket key, or isolated words. A reference manual saying "must" describes a rule, not necessarily a task; a report of completed work is not a request to do that work.
 For mixed sources, choose task-oriented when the primary purpose is to request work; otherwise choose informational. Do not invent an action or goal for informational material.

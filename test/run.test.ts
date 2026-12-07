@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { connectAgent, parsePlan, RunAbortedError, runTask, type RunPhase } from "../src/index";
+import { join, resolve } from "node:path";
+import { connectAgent, parsePlan, RunAbortedError, runTask, type RunPhase, type TaskType } from "../src/index";
 import { ago, runSummary, type RunRecord } from "../src/run/summary";
 
 const ROOT = new URL("..", import.meta.url).pathname;
@@ -34,14 +34,22 @@ function fakeAgent(turns: unknown[]) {
     events: async () => JSON.parse(await Bun.file(logPath).text()) as any[],
   };
 }
-const plan = (p: unknown) => ({ reply: `<cogitate-plan>${JSON.stringify(p)}</cogitate-plan>` });
+const classification = (type: string) => ({ reply: `<cogitate-task-type>${type}</cogitate-task-type>` });
+const plan = (p: unknown, implementation = true) => ({
+  reply: `<cogitate-plan>${JSON.stringify(p)}</cogitate-plan>` +
+    (implementation ? "<cogitate-implementation-plan>## Scope & Edge Cases\nKeep the API stable.</cogitate-implementation-plan>" : ""),
+});
 const done = (summary: string) => ({ reply: `<cogitate-status>done</cogitate-status><cogitate-summary>${summary}</cogitate-summary>` });
+const delivered = (markdown: string) => ({ reply: `${done("verified").reply}<cogitate-deliverable>${markdown}</cogitate-deliverable>` });
 const SMALL = { size: "small", summary: "Rename the loader", subtasks: [] };
 const LARGE = { size: "large", summary: "Split the service", subtasks: [{ title: "Extract module", detail: "tests pass" }, { title: "Wire it up" }] };
 const noQuestions = async () => { throw new Error("unexpected question"); };
 
-async function withSession<T>(turns: unknown[], fn: (s: Awaited<ReturnType<typeof connectAgent>>, events: () => Promise<any[]>) => Promise<T>) {
-  const fake = fakeAgent(turns);
+async function withSession<T>(
+  turns: unknown[], fn: (s: Awaited<ReturnType<typeof connectAgent>>, events: () => Promise<any[]>) => Promise<T>,
+  type: TaskType | null = "Implementation",
+) {
+  const fake = fakeAgent(type ? [classification(type), ...turns] : turns);
   const session = await connectAgent({ command: fake.command, env: fake.env });
   try {
     return await fn(session, fake.events);
@@ -79,15 +87,17 @@ describe("runTask", () => {
         beforeExecute: () => session.setPolicy("allow-all"),
         onPhase: (e) => phases.push(e.phase),
       });
-      expect(result).toMatchObject({ ok: true, problem: null, steps: [{ title: "Rename the loader", status: "done", summary: "renamed" }] });
+      expect(result).toMatchObject({ ok: true, taskType: "Implementation", problem: null, steps: [{ title: "Rename the loader", status: "done", summary: "renamed" }] });
+      expect(result.plan?.implementationPlan).toContain("Keep the API stable.");
       expect(result.verification?.summary).toBe("verified");
-      expect(phases).toEqual(["assess", "planned", "execute", "step", "verify", "step"]);
+      expect(phases).toEqual(["assess", "classified", "planned", "execute", "step", "verify", "step"]);
       const p = await prompts(events);
-      expect(p).toHaveLength(3);
-      expect(p[0]).toContain("assess the task size");
+      expect(p).toHaveLength(4);
+      expect(p[0]).toContain("Classify the primary deliverable");
       expect(p[0]).toContain("Rename the config loader.");
-      expect(p[1]).toContain("Complete the whole task now");
-      expect(p[2]).toContain("Final verification");
+      expect(p[1]).toContain("AC-to-Test Mapping");
+      expect(p[2]).toContain("Complete the whole task now");
+      expect(p[3]).toContain("Final verification (Implementation)");
       const perms = (await events()).filter((e) => e.type === "permission").map((e) => e.outcome.optionId);
       expect(perms).toEqual(["reject", "allow"]);
     });
@@ -114,11 +124,11 @@ describe("runTask", () => {
       expect(asked).toEqual([["Which module name?", "Keep old path?"]]);
       expect(titles).toEqual(["0/2 Extract module", "1/2 Wire it up"]);
       const p = await prompts(events);
-      expect(p[1]).toContain("Subtask 1 of 2\nExtract module\ntests pass");
-      expect(p[2]).toContain("Answer: billing");
-      expect(p[2]).toContain("Answer: (no answer; use your best judgment");
-      expect(p[3]).toContain("Subtask 2 of 2\nWire it up");
-      expect(p[4]).toContain("Final verification");
+      expect(p[2]).toContain("Subtask 1 of 2\nExtract module\ntests pass");
+      expect(p[3]).toContain("Answer: billing");
+      expect(p[3]).toContain("Answer: (no answer; use your best judgment");
+      expect(p[4]).toContain("Subtask 2 of 2\nWire it up");
+      expect(p[5]).toContain("Final verification");
     });
   });
 
@@ -129,7 +139,7 @@ describe("runTask", () => {
       expect(result.ok).toBe(false);
       expect(result.problem).toBe(`blocked on "Extract module": no access`);
       expect(result.verification).toBeNull();
-      expect(await prompts(events)).toHaveLength(2);
+      expect(await prompts(events)).toHaveLength(3);
     });
   });
 
@@ -146,8 +156,8 @@ describe("runTask", () => {
       const result = await runTask({ session, context: CONTEXT, ask: noQuestions });
       expect(result.ok).toBe(true);
       const p = await prompts(events);
-      expect(p[1]).toContain("did not contain a <cogitate-plan> block");
-      expect(p[3]).toContain("<cogitate-status>done</cogitate-status>");
+      expect(p[2]).toContain("did not contain a <cogitate-plan> block");
+      expect(p[4]).toContain("<cogitate-status>done</cogitate-status>");
     });
     await withSession([{ reply: "sure" }], async (session) => {
       const result = await runTask({ session, context: CONTEXT, ask: noQuestions, maxAttempts: 2 });
@@ -155,6 +165,43 @@ describe("runTask", () => {
       expect(result.plan).toBeNull();
       expect(result.problem).toContain("after 2 attempt(s)");
     });
+  });
+
+  test("rejects an unsupported task type and stops before planning", async () => {
+    await withSession([classification("Documentation")], async (session, events) => {
+      const result = await runTask({ session, context: CONTEXT, ask: noQuestions, maxAttempts: 2 });
+      expect(result).toMatchObject({ ok: false, taskType: null, plan: null, deliverable: null });
+      expect(await prompts(events)).toEqual([expect.stringContaining("Classify the primary deliverable"), expect.stringContaining("exactly one of Research, Implementation, or Design")]);
+    }, null);
+  });
+
+  test.each([
+    ["Research", "Core Research Questions", "Option & Capability Matrix", "Design Handoff Brief"],
+    ["Design", "System Facts", "Options & Trade-offs", "Implementation Ticket Draft"],
+  ] as const)("%s checks inputs and verifies a full deliverable with its own rubric", async (type, input, section, handoff) => {
+    const markdown = `# ${type} deliverable\n\n## ${handoff}`;
+    await withSession([
+      { reply: "<cogitate-question>What is the required stack?</cogitate-question>" },
+      { reply: "<cogitate-question>Which stack should be evaluated?</cogitate-question>" },
+      plan(SMALL, false), done("work completed"), done("summary only"), delivered(markdown),
+    ], async (session, events) => {
+      const answers = ["", "TypeScript"];
+      const result = await runTask({
+        session, context: CONTEXT, ask: async () => [answers.shift()!],
+        beforeExecute: (_plan, detected) => expect(detected).toBe(type),
+      });
+      expect(result).toMatchObject({ ok: true, taskType: type, deliverable: markdown });
+      const p = await prompts(events);
+      expect(p[1]).toContain(input);
+      expect(p[1]).toContain(section);
+      expect(p[1]).toContain("ask concise, targeted questions before returning a plan");
+      expect(p[1]).not.toContain("AC-to-Test Mapping");
+      expect(p[2]).toContain("unanswered; ask again if this input is required");
+      expect(p[3]).toContain("Answer: TypeScript");
+      expect(p[4]).toContain("leave the workspace unchanged");
+      expect(p[5]).toContain(handoff);
+      expect(p[6]).toContain(`include the full Markdown ${type.toLowerCase()} deliverable`);
+    }, type);
   });
 
   test("declining to answer aborts the run", async () => {
@@ -165,9 +212,11 @@ describe("runTask", () => {
 });
 
 describe("run CLI", () => {
-  async function cli(args: string[], cwd = tmp) {
-    const proc = Bun.spawn(["bun", CLI, ...args], { cwd, env: { ...process.env, COGITATE_HOME: join(cwd, ".home") }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-    proc.stdin.end();
+  async function cli(args: string[], cwd = tmp, env: Record<string, string> = {}, tty = false) {
+    const cmd = ["bun", CLI, ...args];
+    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const argv = !tty ? cmd : process.platform === "darwin" ? ["script", "-q", "/dev/null", ...cmd] : ["script", "-qec", cmd.map(quote).join(" "), "/dev/null"];
+    const proc = Bun.spawn(argv, { cwd, env: { ...process.env, COGITATE_HOME: join(cwd, ".home"), ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     return { stdout, stderr, code };
   }
@@ -178,6 +227,26 @@ describe("run CLI", () => {
     const r = await cli(["run", "task.cog.md"], dir);
     expect(r.code).toBe(2);
     expect(r.stderr).toContain("needs an interactive terminal");
+  });
+
+  test("saves a verified Design document and keeps execution read-only", async () => {
+    const dir = mkdtempSync(join(tmp, "design-"));
+    await Bun.write(join(dir, "task.cog.md"), CONTEXT.replace("Rename the config loader.", "Design the next version of the config loader."));
+    const markdown = "# Config Loader Design\n\nImplementation ticket and acceptance criteria.";
+    const fake = fakeAgent([
+      classification("Design"), plan(SMALL, false),
+      { ...done("drafted"), permission: { kind: "edit", title: "Modify the loader" } },
+      delivered(markdown),
+    ]);
+    const r = await cli(["run", "task.cog.md", "--agent", fake.command.map((part) => `"${part}"`).join(" ")], dir, fake.env, true);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("Type: Design");
+    const artifact = resolve(dir, r.stdout.match(/Deliverable: ([^\r\n]+)/)![1]!);
+    expect(await Bun.file(artifact).text()).toBe(markdown + "\n");
+    const record = await Bun.file(artifact.replace(/\.md$/, ".json")).json();
+    expect(record).toMatchObject({ taskType: "Design", status: "completed" });
+    expect(await Bun.file(record.deliverablePath).text()).toBe(markdown + "\n");
+    expect((await fake.events()).find((event) => event.type === "permission")?.outcome.optionId).toBe("reject");
   });
 
   test("informational contexts stop without an agent or terminal", async () => {

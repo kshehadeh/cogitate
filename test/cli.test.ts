@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { VERSION } from "../src/version";
+import { registryLaunch } from "../src/acp/agents";
 
 const ROOT = resolve(import.meta.dir, "..");
 const CLI = join(ROOT, "src/cli.ts");
@@ -11,10 +12,10 @@ let tmp: string;
 beforeAll(() => { tmp = mkdtempSync(join(tmpdir(), "cogitate-cli-")); });
 afterAll(() => { rmSync(tmp, { recursive: true, force: true }); });
 
-async function cli(args: string[], input = DOCUMENT) {
+async function cli(args: string[], input = DOCUMENT, env: Record<string, string | undefined> = {}) {
   const proc = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: tmp,
-    env: { ...process.env, COGITATE_HOME: join(tmp, ".home") },
+    env: { ...process.env, COGITATE_AGENT: undefined, COGITATE_HOME: join(tmp, ".home"), ...env },
     stdin: new Blob([input]),
     stdout: "pipe",
     stderr: "pipe",
@@ -31,7 +32,7 @@ describe("CLI command handling", () => {
       const r = await cli(args);
       expect(r.code).toBe(args.length ? 0 : 2);
       expect(r.stderr).toBe("");
-      for (const command of ["parse", "hash", "lint", "seal", "context", "run", "recent", "memory", "server", "update"]) {
+      for (const command of ["parse", "hash", "lint", "seal", "context", "run", "recent", "memory", "server", "update", "agent"]) {
         expect(r.stdout).toContain(command);
       }
     }
@@ -154,5 +155,44 @@ describe("CLI command handling", () => {
         expect(r.stderr).not.toContain("file not found");
       }
     }
+  });
+});
+
+describe("agent selection", () => {
+  test("persists a custom default and preserves flag and environment precedence", async () => {
+    const env = { COGITATE_HOME: join(tmp, "agent settings") };
+    const saved = "cogitate-test-saved-agent";
+    const override = "cogitate-test-env-agent";
+    const flag = "cogitate-test-flag-agent";
+    const list = await cli(["agent", "list"], DOCUMENT, env);
+    expect(list.stdout).toContain("claude\tClaude Agent");
+    expect(list.stdout).toContain("copilot\tGitHub Copilot CLI");
+    expect((await cli(["agent", "show"], DOCUMENT, env)).stdout).toContain("Run command: droid exec --output-format acp --auto medium");
+    expect((await cli(["agent", "set", "--command", `${saved} 'arg with spaces'`], DOCUMENT, env)).stdout).toContain("Default agent: custom");
+    expect((await cli(["agent", "show"], DOCUMENT, env)).stdout).toContain(`Command: ${saved} "arg with spaces"`);
+    expect((await cli(["agent", "set", "--command", ""], DOCUMENT, env)).code).toBe(2);
+    const context = ["context", "-", "-o", "unused.cog.md", "--no-memory"];
+    expect((await cli(context, DOCUMENT, env)).stderr).toContain(`could not start agent "${saved} arg with spaces"`);
+    const overridden = { ...env, COGITATE_AGENT: override };
+    expect((await cli(context, DOCUMENT, overridden)).stderr).toContain(`could not start agent "${override}"`);
+    expect((await cli([...context, "--agent", flag], DOCUMENT, overridden)).stderr).toContain(`could not start agent "${flag}"`);
+  });
+
+  test("resolves registry distributions with their own arguments and environment", () => {
+    const agent = {
+      id: "example", name: "Example",
+      distribution: {
+        binary: { "darwin-aarch64": { cmd: "./bin/example-acp", args: ["acp", "stdio"] } },
+        npx: { package: "@example/agent@1.2.3", args: ["--acp"], env: { EXAMPLE_MODE: "readonly" } },
+        uvx: { package: "example-agent==1.2.3", args: ["serve"] },
+      },
+    };
+    expect(registryLaunch(agent, "darwin-aarch64", (bin) => `/bin/${bin}`).command).toEqual(["/bin/example-acp", "acp", "stdio"]);
+    expect(registryLaunch(agent, "linux-x86_64", (bin) => `/bin/${bin}`)).toEqual({
+      command: ["/bin/npx", "--yes", "@example/agent@1.2.3", "--acp"], env: { EXAMPLE_MODE: "readonly" },
+    });
+    expect(registryLaunch(agent, "linux-x86_64", (bin) => bin === "uvx" ? "/bin/uvx" : null).command).toEqual(["/bin/uvx", "example-agent==1.2.3", "serve"]);
+    expect(registryLaunch(agent, "linux-x86_64", (bin) => bin === "bunx" ? "/bin/bunx" : null).command).toEqual(["/bin/bunx", "--bun", "@example/agent@1.2.3", "--acp"]);
+    expect(() => registryLaunch(agent, "linux-x86_64", () => null)).toThrow("Install npx or uvx or bunx");
   });
 });

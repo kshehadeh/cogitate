@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { hashDocument } from "../canonical";
 import { parse } from "../parse";
 import type { Graph } from "../memory/engine";
+import { LOCATION_FIELDS, sourceCitation, sourceLocation } from "../memory/folder-map";
 import { filterToProject, searchGraphItems, snapshotGraph, snapshotRevisionItems, type GraphViewDetail } from "../memory/graph-view";
 import { enabledMemory, openMemory, projectRoot, recall } from "../memory/memory";
 import { recentEntries } from "../store";
@@ -71,15 +72,32 @@ async function preview(kind: string, id: string): Promise<Response> {
   return withMemory(async (graph) => {
     if (kind === "item") {
       const [item] = graph.query(
-        "MATCH (i:Item {id: $id}) RETURN i.section AS section, i.ref AS ref, i.text AS text, i.quote AS quote, i.line AS line, i.inferred AS inferred",
+        `MATCH (i:Item {id: $id}) OPTIONAL MATCH (loc:MapLocation) WHERE loc.id = i.id
+         RETURN i.section AS section, i.ref AS ref, i.text AS text, i.quote AS quote, i.line AS line, i.inferred AS inferred, ${LOCATION_FIELDS}`,
         { id },
       );
       if (!item) return json({ error: "This item is no longer indexed. Refresh the graph." }, 404);
+      const location = sourceLocation(item);
       return json({
         title: item.ref ? `[${item.ref}] ${item.section}` : item.section,
-        detail: `Line ${item.line}${item.inferred ? " · inferred" : ""}`,
-        html: renderMarkdown(item.text as string),
+        detail: `${location ? `${sourceCitation(location)} · ${location.root}` : `Line ${item.line}`}${item.inferred ? " · inferred" : ""}`,
+        html: location ? `<p>${Bun.escapeHTML(item.text as string)}</p>` : renderMarkdown(item.text as string),
         quote: item.quote || undefined,
+      });
+    }
+
+    const [part] = graph.query(
+      `MATCH (m:MapPart {id: $id}), (r:Revision {id: $id})
+       RETURN m.name AS name, m.root AS root, r.kind AS kind, r.capturedAt AS capturedAt`,
+      { id },
+    );
+    if (part) {
+      const items = snapshotRevisionItems(graph, id).nodes;
+      return json({
+        title: part.name,
+        detail: `${part.kind} · ${part.root} · ${part.capturedAt}`,
+        html: items.length ? `<ul>${items.map((item) => `<li>${Bun.escapeHTML(item.title.replace(/\n/g, " — "))}</li>`).join("")}</ul>` :
+          "No findings for this component.",
       });
     }
 

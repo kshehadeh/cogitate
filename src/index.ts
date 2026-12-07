@@ -25,6 +25,7 @@ export {
   type RunResult,
   type RunPhase,
   type TaskPlan,
+  type TaskType,
   type Subtask,
   type StepResult,
 } from "./run/run";

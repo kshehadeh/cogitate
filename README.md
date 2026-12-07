@@ -142,7 +142,22 @@ input plus a short hash of it, so similar inputs never collide:
     runs/<timestamp>.json     # one record per cogitate run
   memory/                     # shared memory graph, after cogitate memory init
   engine/                     # unpacked graph engine used by memory
+  logs/cogitate.jsonl          # current diagnostic log; .1 is the previous file
 ```
+
+Cogitate keeps the current diagnostic log and one previous generation, about
+1 MiB each, under `$COGITATE_HOME/logs` (default `~/.cogitate/logs`). If a
+command stalls, inspect the latest events:
+
+```sh
+tail -n 30 "${COGITATE_HOME:-$HOME/.cogitate}/logs/cogitate.jsonl"
+```
+
+Use the `invocation` field to group events from the same command. The log
+records command names, build batches, ACP startup stages and turn timings,
+validation failures (including the record, field, and evidence bounds when
+applicable), timeouts, and exit codes. It omits command arguments,
+environment values, prompts, and raw agent replies and stderr.
 
 A ticket key or URL is keyed on the text you typed. A local file is keyed on
 its real absolute path, so the same file converts into the same folder from
@@ -152,8 +167,26 @@ path, and `lint` reports the context as out of date when the file changes.
 Converting the same input again refreshes the stored context in place, keeping
 the IDs of items that still apply (like `--update`). Folders are never deleted
 automatically.
-**Agents.** Any ACP agent works: use `--agent "<command>"` or set
-`COGITATE_AGENT`. Cogitate offers the agent no file or terminal access through
+**Agents.** Choose a default for `context`, `run`, `memory build`, and `memory ask`:
+
+```sh
+cogitate agent list                    # droid, gemini, claude, copilot, codex, opencode
+cogitate agent set claude              # save the choice across terminal sessions
+cogitate agent show                    # see the effective agent and launch command
+cogitate agent list --registry         # discover more ACP agents and their IDs
+cogitate agent set --command 'my-agent --acp'  # save any custom ACP launcher
+```
+
+Set a preset or registry ID to let Cogitate choose its ACP executable, flags,
+and launch environment. It uses installed executables when available. Registry
+packages may be downloaded on first launch through `npx` (or `bunx` when `npx`
+is unavailable) or `uvx`; agents
+distributed only as binaries need their executable on `PATH`. Authenticate
+using the selected agent's own login or credential setup.
+
+An explicit `--agent "<command>"` overrides `COGITATE_AGENT`, which overrides
+the saved choice. Without a selection Cogitate uses Droid. Cogitate offers the
+agent no file or terminal access through
 ACP. When the agent asks permission for a tool call, cogitate approves read,
 search, fetch, and think, and rejects everything else unless you pass
 `--allow-all`. The agent's own settings still decide which tools it runs without
@@ -189,20 +222,29 @@ bun src/cli.ts run ~/.cogitate/ticket-<hash>/context.cog.md   # use a context as
    as is; errors stop the run. Any other input is converted exactly as
    `cogitate context` does (same options, stored in the same `~/.cogitate` folder).
 2. **Informational contexts stop here.** There is nothing to execute.
-3. **Assessment.** For a task-oriented context, the agent first inspects the
-   workspace read-only and decides whether the task is small or large. A small
-   task starts immediately. A large task is split into ordered subtasks, which
-   are printed and then executed one at a time without asking for approval.
+3. **Classification and planning.** The agent identifies the primary deliverable:
+   **Implementation**, **Design**, or **Research**. It uses that type's rubric
+   to plan the work and splits large tasks into ordered subtasks.
+   - **Implementation** prints a plan covering scope and edge cases, affected
+     areas, ordered steps, acceptance criteria mapped to tests, and rollout and
+     observability.
+   - **Design** checks goals, constraints, system facts, and ideas before
+     drafting a design with architecture and contracts, alternatives, failure
+     modes, and an implementation ticket.
+   - **Research** checks the questions, constraints and expectations, known
+     facts, and starting leads before producing findings, an option matrix,
+     a technical deep-dive, a spike plan, and a design handoff.
 4. **Execution.** The agent completes each step and reports it done or blocked.
-   A blocked step stops the run. The agent may ask questions only when it
-   cannot continue without your answer; cogitate shows them on the terminal and
-   sends your answers back. An empty answer tells the agent to use its best
-   judgment. Ctrl-D aborts the run.
-5. **Verification.** A final turn checks the goal and `!` constraints against
-   the actual state, fixing what it can. The run exits 0 only if this passes.
+   A blocked step stops the run. Cogitate asks targeted questions when inputs
+   are missing or unclear; an empty answer leaves required Design or Research
+   inputs unanswered. Ctrl-D aborts the run.
+5. **Verification.** A final turn checks the goal, `!` constraints, and
+   the task's rubric. Implementation verifies changes against the mapped
+   checks. Design and Research keep execution read-only and save the verified
+   document as `runs/<timestamp>.md`. The run exits 0 only if verification passes.
 
 Each run writes `runs/<timestamp>.json` in the input's folder (for a stored
-context, its own folder) and updates it after every step: the plan, each
+context, its own folder) and updates it after every step: the task type, plan, each
 step's result, your answers, the verification result, and a final status of
 `completed`, `blocked`, `failed`, or `aborted`.
 
@@ -218,6 +260,9 @@ and in your other projects. It is off until you enable it once:
 
 ```sh
 cogitate memory init                    # enable memory for all projects
+cogitate memory build ./my-project      # build or refresh a folder map; enables memory
+cogitate memory search "Where are failed payments retried?"  # from inside the project
+cogitate memory ask "Why did we decide to retry failed payments?"
 cogitate memory explain task.cog.md     # show what run would recall for it
 cogitate memory graph                   # write an interactive HTML view of the graph
 cogitate run task.cog.md --no-memory    # skip memory for one invocation
@@ -230,7 +275,40 @@ run transcripts, and your answers are never indexed. Re-indexing an updated
 context replaces its previous revision, so superseded items are no longer
 recalled.
 
-Before a run plans, cogitate looks for items in *other* contexts that share a
+`memory build` detects software from source files and build manifests. It maps
+entry points, components, key flows, configuration, and tests, using nearby
+docs as supporting evidence. For folders without software, it maps topics
+and relationships across documents. The graph groups findings by component
+and shows typed relationships with source paths and line ranges. Search by
+behavior, symbol, or path in the CLI or dashboard. Rerun `memory build` to
+refresh the folder; unchanged folders skip analysis, and a failed refresh
+keeps the previous map.
+
+`memory ask` ranks both indexed contexts and folder map findings, then follows
+their references and relationships for supporting evidence. It searches the
+current project by default; `--all-projects` includes other projects. By
+default, it sends the question and a bounded set of excerpts to the configured
+ACP agent for a cited answer. Use `--evidence` to see the ranked matches and
+source locations locally without starting an agent. Answers reflect what was
+indexed and may be out of date.
+
+Builds send bounded, numbered excerpts to the configured ACP agent. Cogitate
+resolves finding citations from excerpt IDs and line ranges and asks for fewer
+records if a reply is cut off. Builds respect
+Git ignores for untracked files and `.gitignore`
+rules outside Git. Common dependency, generated, and credential paths,
+symlinks, and binary or oversized files are excluded. Credential-like text
+is redacted heuristically; use ignore rules for sensitive files.
+Build progress names the files being analyzed or the findings being connected.
+In an interactive terminal, one status line shows the active batch, its elapsed
+time, and whether the agent is starting or working; redirected stderr uses plain
+lines. `--timeout <seconds>` limits startup and each individual turn.
+
+Before a run plans, Cogitate ranks findings from the current project's
+folder maps against the task's wording, then follows relevant relationships
+to provide source citations. It also recalls evidence from other contexts:
+
+Cogitate looks for items in *other* contexts that share a
 distinctive identifier with the task (a snake_case or camelCase name, a file
 path, a ticket key, or anything in backticks), then follows their `[id]`
 references in both directions. A fact that mentions `user_name` therefore
@@ -263,6 +341,31 @@ share identifiers, with pan, zoom, and hover details. Small graphs (up to 150
 items) also draw every item by default, colored by section. `--collapse`
 forces the overview, `--items` forces item detail on a large graph, and
 `--terms` adds the shared identifiers themselves.
+### MCP memory tools
+
+Run `cogitate memory init` once, then add Cogitate to your MCP client's stdio
+server configuration. For clients that use an `mcpServers` object:
+
+```json
+{
+  "mcpServers": {
+    "cogitate": {
+      "command": "/absolute/path/to/cogitate",
+      "args": ["mcp", "--project", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+`--project` selects the Git root containing that directory, or the directory
+itself outside Git. If omitted, Cogitate uses the MCP process's working directory.
+The server uses the same memory store as the CLI (`$COGITATE_HOME` or `~/.cogitate`).
+
+| Tool | Inputs | Result |
+| --- | --- | --- |
+| `memory_add` | `text`, optional `format` (`text` or `cogitate`) | Saves a plain note or validates and stores a complete `.cog.md` document. Returns the stored path and revision hash. Resubmitting identical content to the same project is a no-op. |
+| `memory_query` | `query` | Returns ranked excerpts and citations from the project's notes, indexed contexts, and folder maps. The MCP client can use the evidence to answer; Cogitate does not launch an ACP agent. |
+
 ### Local memory server
 
 ```sh
@@ -310,8 +413,9 @@ the planned task if it has been run, and its folder.
 `run` requires an interactive terminal (stdin cannot be the source) and exits
 2 without one. While preparing the context and assessing the task, only read,
 search, fetch, and think tool calls are approved (`--allow-all` approves
-everything). During execution all tool calls are approved; pass `--read-only`
-to keep the restriction. The default agent for `run` is
+everything). During Implementation execution all tool calls are approved;
+pass `--read-only` to keep the restriction. Research and Design execution
+keep the read-only approvals. With no saved selection or override, `run` uses
 `droid exec --output-format acp --auto medium`, because `droid exec` is
 read-only without `--auto`. The agent's own settings still decide what it may
 do.

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -330,6 +330,18 @@ describe("ACP client with a fake agent", () => {
     expect(progress).toEqual([{ type: "turn_started" }, { type: "turn_finished" }]);
   });
 
+  test.each([
+    ["initialize", "initializing ACP"],
+    ["session/new", "opening the ACP session"],
+  ])("a stalled %s request times out before the first prompt", async (stage, message) => {
+    const fake = fakeAgent([]);
+    const error = await connectAgent({
+      command: fake.command, env: { ...fake.env, FAKE_SETUP_HANG: stage }, timeoutMs: 500,
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AgentTimeoutError);
+    expect((error as Error).message).toContain(message);
+  });
+
   test("an agent that exits is reported with its exit code", async () => {
     await expect(connectAgent({ command: ["bun", "-e", "process.exit(3)"] })).rejects.toThrow(/exited with code 3/);
     await expect(connectAgent({ command: ["definitely-not-a-command-xyz"] })).rejects.toBeInstanceOf(AgentError);
@@ -505,7 +517,7 @@ describe("context CLI", () => {
   }
   /** The single stored context folder for a test directory. */
   function stored(dir: string) {
-    const names = readdirSync(join(dir, ".home"));
+    const names = readdirSync(join(dir, ".home")).filter((name) => name !== "logs");
     expect(names).toHaveLength(1);
     const d = join(dir, ".home", names[0]!);
     return { name: names[0]!, dir: d, context: join(d, "context.cog.md"), source: join(d, "source.md"), meta: join(d, "input.json") };
@@ -558,14 +570,14 @@ describe("context CLI", () => {
     expect(meta.updatedAt >= createdAt).toBe(true);
   });
 
-  test("-o still writes next to the chosen path and leaves the store alone", async () => {
+  test("-o still writes next to the chosen path without creating a stored context", async () => {
     const dir = mkdtempSync(join(tmp, "explicit-"));
     await Bun.write(join(dir, "ticket.md"), SOURCE);
     const fake = fakeConverter([{ reply: wrap(GOOD) }]);
     const r = await cli(["context", "ticket.md", "-o", "out/ticket.cog.md", "--agent", fake.command.join(" ")], fake.env, dir);
     expect(r.code).toBe(0);
     expect(parse(await Bun.file(join(dir, "out/ticket.cog.md")).text()).document.meta["source-file"]).toBe("../ticket.md");
-    expect(existsSync(join(dir, ".home"))).toBe(false);
+    expect(readdirSync(join(dir, ".home"))).toEqual(["logs"]);
   });
 
   test("shows filtered tool and plan progress on stderr without verbose", async () => {
@@ -603,7 +615,7 @@ describe("context CLI", () => {
       { ...fake.env, COGITATE_AGENT: "not-a-real-agent" }, dir);
     expect(override.code).toBe(0);
     expect(await Bun.file(join(dir, "second.cog.md")).exists()).toBe(true);
-    expect(existsSync(join(dir, ".home"))).toBe(false);
+    expect(readdirSync(join(dir, ".home"))).toEqual(["logs"]);
   });
 
   test("quiet CLI turns show elapsed progress and stop after completion", async () => {
@@ -680,7 +692,7 @@ describe("context CLI", () => {
     const fake = fakeConverter([{ reply: wrap(GOOD) }]);
     expect((await cli(["context", "https://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir)).code).toBe(0);
     expect((await cli(["context", "http://example.com/t.md", "--agent", fake.command.join(" ")], fake.env, dir)).code).toBe(0);
-    const names = readdirSync(join(dir, ".home")).sort();
+    const names = readdirSync(join(dir, ".home")).filter((name) => name !== "logs").sort();
     expect(names).toHaveLength(2);
     for (const name of names) expect(name).toMatch(/^example\.com-t\.md-[0-9a-f]{8}$/);
   });

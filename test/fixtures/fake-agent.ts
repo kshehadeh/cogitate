@@ -11,6 +11,7 @@ type Turn = {
   delayMs?: number;
   stopReason?: acp.StopReason;
   exitCode?: number;
+  promptIncludes?: string;
 };
 
 const script = JSON.parse(await Bun.file(process.env.FAKE_SCRIPT!).text()) as { turns: Turn[] };
@@ -36,20 +37,27 @@ const stdout = new WritableStream<Uint8Array>({
 
 acp
   .agent({ name: "fake-agent" })
-  .onRequest(acp.methods.agent.initialize, () => ({
-    protocolVersion: acp.PROTOCOL_VERSION,
-    agentCapabilities: {},
-    agentInfo: { name: "fake-agent", version: "1.0.0" },
-  }))
-  .onRequest(acp.methods.agent.session.new, () => ({ sessionId: "fake-session" }))
+  .onRequest(acp.methods.agent.initialize, async () => {
+    if (process.env.FAKE_SETUP_HANG === "initialize") await new Promise<never>(() => {});
+    return {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      agentCapabilities: {},
+      agentInfo: { name: "fake-agent", version: "1.0.0" },
+    };
+  })
+  .onRequest(acp.methods.agent.session.new, async () => {
+    if (process.env.FAKE_SETUP_HANG === "session/new") await new Promise<never>(() => {});
+    return { sessionId: "fake-session" };
+  })
   .onNotification(acp.methods.agent.session.cancel, async () => {
     await record({ type: "cancel" });
     cancelTurn?.();
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client }) => {
-    const t = script.turns[Math.min(turn, script.turns.length - 1)]!;
-    turn++;
     const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+    const t = script.turns.find((entry) => entry.promptIncludes && text.includes(entry.promptIncludes)) ??
+      script.turns[Math.min(turn, script.turns.length - 1)]!;
+    turn++;
     await record({ type: "prompt", text });
     for (const update of t.updates ?? []) {
       await client.notify(acp.methods.client.session.update, { sessionId: params.sessionId, update });

@@ -30,6 +30,7 @@ window.mountCogitateGraph = function (svg, data, options) {
     contains: { stroke: edgeColor, width: 1 },
     mentions: { stroke: "var(--graph-mention, #e2e8f0)", width: 1, dash: "3 3" },
     refers: { stroke: linkColor, width: 1.5, arrow: true },
+    implementation: { stroke: linkColor, width: 1.5, arrow: true },
     related: { stroke: linkColor, width: 2 },
   };
   const REST = { indexed: 150, related: 240, contains: 110, refers: 170, mentions: 100 };
@@ -62,7 +63,7 @@ window.mountCogitateGraph = function (svg, data, options) {
   const links = [];
   for (const e of data.edges) {
     const s = byId.get(e.from), t = byId.get(e.to);
-    if (s !== undefined && t !== undefined) links.push({ s, t, kind: e.kind, label: e.label });
+    if (s !== undefined && t !== undefined) links.push({ s, t, kind: e.kind, label: e.label, evidence: e.evidence });
   }
 
   // Force layout: repulsion, springs along edges, gentle pull to the center.
@@ -109,6 +110,11 @@ window.mountCogitateGraph = function (svg, data, options) {
     const line = el("line", { stroke: st.stroke, "stroke-width": st.width });
     if (st.dash) line.setAttribute("stroke-dasharray", st.dash);
     if (st.arrow) line.setAttribute("marker-end", "url(#arrow)");
+    if (l.evidence) {
+      const title = el("title", {});
+      title.textContent = `${l.label}: ${l.evidence}`;
+      line.appendChild(title);
+    }
     world.appendChild(line);
     let label = null;
     if (l.label) {

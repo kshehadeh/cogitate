@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashDocument, parse } from "../src/index";
 import { filterToProject, renderGraphHtml, searchGraphItems, snapshotGraph, snapshotRevisionItems } from "../src/memory/graph-view";
 import { distinctiveTerms, indexContext, memoryStore, openMemory, recall } from "../src/memory/memory";
+import { inventoryFolder } from "../src/memory/folder-input";
 import { MEMORY_HEADING } from "../src/run/instructions";
 
 const ROOT = new URL("..", import.meta.url).pathname;
@@ -64,7 +65,7 @@ ${claim}
 # relationships
 No relationships supported by the source.
 `;
-const PLAN = `<cogitate-plan>{"size": "small", "summary": "Drop the column", "subtasks": []}</cogitate-plan>`;
+const PLAN = `<cogitate-plan>{"size": "small", "summary": "Drop the column", "subtasks": []}</cogitate-plan><cogitate-implementation-plan>## Scope & Edge Cases\nRemove the old column.</cogitate-implementation-plan>`;
 const DONE = "<cogitate-status>done</cogitate-status><cogitate-summary>Dropped it and ran the tests.</cogitate-summary>";
 
 let n = 0;
@@ -91,8 +92,154 @@ async function cli(args: string[], cwd: string, env: Record<string, string> = {}
 }
 
 function runAgent() {
-  return fakeAgent([{ reply: PLAN, permission: { kind: "edit", title: "Edit users.sql" } }, { reply: DONE }]);
+  return fakeAgent([
+    { reply: "<cogitate-task-type>Implementation</cogitate-task-type>" },
+    { reply: PLAN, permission: { kind: "edit", title: "Edit users.sql" } },
+    { reply: DONE },
+  ]);
 }
+
+describe("folder memory", () => {
+  const reply = (tag: string, data: unknown) => `<${tag}>${JSON.stringify(data)}</${tag}>`;
+
+  test("publishes cross-component evidence, recalls it before planning, and refreshes the whole map", async () => {
+    const project = join(tmp, "folder-map");
+    const env = { COGITATE_HOME: join(tmp, ".home-folder-map") };
+    await Bun.write(join(project, "src/cli.ts"), "const evidence = retrieve();\nawait assess(evidence);\n");
+    await Bun.write(join(project, "src/memory/recall.ts"), "const retrieve = () => match(query);\n");
+    await Bun.write(join(project, "src/prompt/assembly.ts"), "const assess = (evidence) => prompt(evidence);\n");
+    await Bun.write(join(project, ".gitignore"), "ignored.ts\n");
+    await Bun.write(join(project, "ignored.ts"), "not sent to the agent");
+    await Bun.write(join(project, ".env"), "PASSWORD=private_value");
+    const task = join(tmp, "folder-map-task.cog.md");
+    await Bun.write(task, TASK.replace("Drop the `user_name` column from the users table.", "Verify how memory reaches the agent before it plans."));
+    const agent = fakeAgent([
+      { promptIncludes: "Candidates:", reply: reply("map-links", [
+        { from: "f1", to: "f2", kind: "calls", evidence: "f1" },
+        { from: "f1", to: "f3", kind: "documents", evidence: "src/cli.ts:2" },
+        { from: "f1", to: "f99", kind: "calls", evidence: "f1" },
+        null,
+        { from: "f1", to: "f3", kind: "calls", evidence: "f1" },
+      ]) },
+      {
+        promptIncludes: '"path":"src/cli.ts"',
+        permission: { kind: "read", title: "Read ignored.ts" },
+        reply: reply("map-findings", [{
+          kind: "entry point", title: "Supply memory before planning", summary: "The CLI retrieves evidence and gives it to assessment.",
+          excerpt: "e1", start: 1, end: 2,
+        }]),
+      },
+      {
+        promptIncludes: '"path":"src/memory/recall.ts"',
+        reply: reply("map-findings", [{
+          kind: "flow", title: "Retrieve evidence", summary: "Use the current query to select related findings.",
+          excerpt: "e1", start: 1, end: 1,
+        }]),
+      },
+      {
+        promptIncludes: '"path":"src/prompt/assembly.ts"',
+        reply: reply("map-findings", [{
+          kind: "flow", title: "Assemble the assessment prompt", summary: "Pass retrieved evidence to the agent as part of task assessment.",
+          excerpt: "e1", start: 1, end: 1,
+        }]),
+      },
+    ]);
+    const built = await cli(["memory", "build", project, "--verbose", "--max-attempts", "1", "--agent", agent.agent], tmp, { ...agent.env, ...env });
+    expect([built.code, built.stdout, built.stderr]).toEqual([
+      0, expect.stringContaining("implementation map (3 findings, 2 relationships)"),
+      expect.stringContaining("permission rejected: Read ignored.ts"),
+    ]);
+    expect(built.stderr).toContain("skipped 3 invalid relationship record(s)");
+    expect(built.stderr).toContain("Analyzing src/cli.ts (batch 1/3)");
+    expect(built.stderr).toContain("Connecting findings: Supply memory before planning");
+    expect(built.stderr).not.toContain("\x1b[2K");
+    const diagnostics = await Bun.file(join(env.COGITATE_HOME, "logs", "cogitate.jsonl")).text();
+    expect(diagnostics).toContain('"event":"memory.build.published"');
+    expect(diagnostics).toContain('"event":"acp.turn.finish"');
+    expect(diagnostics).toContain('"reason":"evidence_not_endpoint","record":2,"field":"evidence"');
+    expect(diagnostics).toContain('"reason":"unknown_endpoint","record":3,"field":"to"');
+    expect(diagnostics).not.toContain("await assess(evidence)");
+    expect(diagnostics).not.toContain("Read ignored.ts");
+    expect((await cli(["memory", "build", ".", "--agent", "missing-agent"], project, env)).stdout).toContain("unchanged");
+    const search = ["memory", "search", "Where does planning happen?"];
+    const searched = await cli(search, project, env);
+    expect(searched.stdout).toContain("src/cli.ts:1-2");
+    expect(searched.stdout).toContain("src/memory/recall.ts:1");
+    expect(searched.stdout).toContain("src/prompt/assembly.ts:1");
+    expect(searched.stdout).toContain("→ calls →");
+    expect((await cli(search, tmp, env)).stdout).toContain("No matching findings");
+    const asked = await cli(["memory", "ask", "What supplies memory?", "--evidence"], project, env);
+    expect([asked.code, asked.stdout]).toEqual([0, expect.stringContaining("src/cli.ts:1-2")]);
+    expect(asked.stdout).toContain("src/memory/recall.ts:1");
+    expect(asked.stdout).toContain("calls (outgoing");
+    const graph = await cli(["memory", "graph", "--items", "-o", "-"], project, env);
+    expect(graph.stdout).toContain('"kind":"implementation","label":"calls","evidence":"src/cli.ts:1-2"');
+
+    const runner = runAgent();
+    expect((await cli(["run", task, "--agent", runner.agent], project, { ...runner.env, ...env }, true)).code).toBe(0);
+    const assessment = (await runner.events()).find((event) => event.type === "prompt" && event.text.includes(MEMORY_HEADING)).text as string;
+    expect(assessment.split(MEMORY_HEADING)[1]).toContain("src/cli.ts:1-2");
+    expect(assessment.split(MEMORY_HEADING)[1]).toContain("src/memory/recall.ts:1");
+    expect(assessment.split(MEMORY_HEADING)[1]).toContain("src/prompt/assembly.ts:1");
+
+    rmSync(join(project, "src/cli.ts"));
+    rmSync(join(project, "src/memory/recall.ts"));
+    const invalid = fakeAgent([{ reply: reply("map-findings", [{
+      kind: "flow", title: "Fabricated finding", summary: "Invalid evidence", excerpt: "e1", start: 10, end: 11,
+    }]) }]);
+    const failed = await cli(["memory", "build", ".", "--max-attempts", "1", "--agent", invalid.agent], project, { ...invalid.env, ...env });
+    expect(failed.stderr).toContain("cite lines within e1");
+    expect((await cli(search, project, env)).stdout).toContain("src/cli.ts:1-2");
+    const refreshed = await cli(["memory", "build", ".", "--agent", agent.agent], project, { ...agent.env, ...env });
+    expect(refreshed.stdout).toContain("1 findings, 0 relationships");
+    expect((await cli(search, project, env)).stdout).not.toContain("src/cli.ts:1-2");
+  }, 20_000);
+
+  test("repairs invalid findings, logs the failed checks, and accepts a longer in-bounds citation", async () => {
+    const root = join(tmp, "folder-repair");
+    const env = { COGITATE_HOME: join(tmp, ".home-folder-repair") };
+    const source = Array.from({ length: 80 }, (_, i) => `export const startup${i + 1} = "ready";`).join("\n") + "\n";
+    await Bun.write(join(root, "entry.ts"), source);
+    const finding = { kind: "entry point", title: "Startup state", summary: "Exposes the startup state.", excerpt: "e1", start: 38, end: 80 };
+    const agent = fakeAgent([
+      { reply: "<map-findings>[", stopReason: "max_tokens" },
+      { promptIncludes: "Previous reply: the agent hit its output token limit", reply: '<map-findings>[{"kind":}]</map-findings>' },
+      { promptIncludes: "Previous reply: malformed JSON", reply: reply("map-findings", [{ ...finding, start: "1" }]) },
+      { promptIncludes: '"start" must be an integer line number', reply: reply("map-findings", [{ ...finding, start: 90, end: 91 }]) },
+      { promptIncludes: "cite lines within e1", reply: `\`\`\`json\n${JSON.stringify([finding])}\n\`\`\`` },
+    ]);
+    const result = await cli(["memory", "build", root, "--agent", agent.agent, "--max-attempts", "5"], tmp, { ...agent.env, ...env });
+    expect([result.code, result.stdout, result.stderr]).toEqual([0, expect.stringContaining("1 findings"), expect.any(String)]);
+    const lastPrompt = (await agent.events()).find((event) => event.type === "prompt").text as string;
+    expect(lastPrompt).toContain("up to 4 findings");
+    expect(lastPrompt).toContain("Prefer 31 lines or fewer, but cite more when needed");
+    expect((await cli(["memory", "search", "Startup state"], root, env)).stdout).toContain("entry.ts:38-80");
+    const log = await Bun.file(join(env.COGITATE_HOME, "logs", "cogitate.jsonl")).text();
+    const failures = log.trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.event === "memory.build.invalid_reply");
+    expect(failures).toMatchObject([
+      { category: "truncated", reason: "max_tokens", attempt: 1, recordLimit: 8 },
+      { category: "format", reason: "malformed_json", attempt: 2, recordLimit: 4 },
+      { category: "schema", reason: "expected_integer", attempt: 3, record: 1, field: "start" },
+      { category: "evidence", reason: "range_outside_excerpt", attempt: 4, record: 1, excerpt: "e1", start: 90, end: 91, expectedStart: 1, expectedEnd: 81 },
+    ]);
+    expect(log).not.toContain("Exposes the startup state.");
+  });
+
+  test("classifies documents and excludes ignored, symlinked, generated, and credential files", async () => {
+    const root = join(tmp, "folder-docs");
+    await Bun.write(join(root, "README.md"), "# Maintenance\nSee the handover notes.\n");
+    await Bun.write(join(root, "nested/.gitignore"), "*.ts\n");
+    await Bun.write(join(root, "nested/ignored.ts"), "export const ignored = 1;");
+    await Bun.write(join(root, "src/compiled.ts"), "// Code generated; do not edit.\nexport const generated = 1;");
+    await Bun.write(join(root, "secrets.json"), '{"token":"private_value"}');
+    await Bun.write(join(root, "settings.json"), '{\n"token": "private_value"\n}');
+    symlinkSync(join(root, "nested/ignored.ts"), join(root, "linked.ts"));
+    const input = await inventoryFolder(root, home);
+    expect(input.mode).toBe("document map");
+    expect(input.files.map((file) => file.path)).toEqual(["README.md", "settings.json"]);
+    expect(input.files[1]!.lines).not.toContain('"token": "private_value"');
+  });
+});
 
 describe("distinctive terms", () => {
   test("keep identifiers, paths, and ticket keys but not ordinary words", () => {
@@ -219,6 +366,56 @@ describe("memory graph", () => {
     }));});
 
 describe("memory CLI across runs", () => {
+  test("answers natural-language questions with scoped, cited context evidence", async () => {
+    const project = join(tmp, "ask-project");
+    const elsewhere = join(tmp, "ask-elsewhere");
+    const askHome = join(tmp, ".home-ask");
+    const env = { COGITATE_HOME: askHome };
+    mkdirSync(project);
+    mkdirSync(elsewhere);
+    expect((await cli(["memory", "init"], project, env)).code).toBe(0);
+    const migration = join(project, "migration.cog.md");
+    const jobs = join(elsewhere, "jobs.cog.md");
+    const migrationText = REF.replace('column"', 'column nightly"');
+    const jobsText = informational("The payroll job reads nightly as well.");
+    await Bun.write(migration, migrationText);
+    await Bun.write(jobs, jobsText);
+    const dir = join(askHome, "memory");
+    const graph = await openMemory({ dir, config: join(dir, "config.json"), graph: join(dir, "graph.lbug") });
+    try {
+      indexContext(graph, project, migration, migrationText);
+      indexContext(graph, elsewhere, jobs, jobsText);
+    } finally {
+      graph.close();
+    }
+
+    const ask = ["memory", "ask", "Which process reads nightly?"];
+    const evidence = await cli([...ask, "--evidence", "--agent", "missing-agent"], project, env);
+    expect([evidence.code, evidence.stderr]).toEqual([0, ""]);
+    expect(evidence.stdout).toContain("[M1]");
+    expect(evidence.stdout).toContain("migration.cog.md:10");
+    expect(evidence.stdout).toContain("cites f1");
+    expect(evidence.stdout).not.toContain("payroll");
+    const all = await cli([...ask, "--evidence", "--all-projects"], project, env);
+    expect(all.stdout).toContain("payroll");
+
+    const agent = fakeAgent([{ reply: "The CSV export [M1].", permission: { kind: "read", title: "Read files" } }]);
+    const answered = await cli([...ask, "--agent", agent.agent], project, { ...env, ...agent.env });
+    expect([answered.code, answered.stdout]).toEqual([0, expect.stringContaining("The CSV export [M1].\n\nSources:\n[M1]")]);
+    expect(await agent.events()).toContainEqual({ type: "permission", kind: "read", outcome: { outcome: "selected", optionId: "reject" } });
+    const prompt = (await agent.events()).find((event) => event.type === "prompt").text;
+    expect(prompt).toContain("column nightly");
+    expect(prompt).not.toContain("payroll");
+
+    const noMatch = await cli(["memory", "ask", "Who rotates certificates?", "--agent", "missing-agent"], project, env);
+    expect([noMatch.code, noMatch.stdout]).toEqual([0, expect.stringContaining("No matching evidence")]);
+    const invalid = fakeAgent([{ reply: "It is the export [M99]." }]);
+    const fallback = await cli([...ask, "--agent", invalid.agent], project, { ...env, ...invalid.env });
+    expect([fallback.code, fallback.stderr]).toEqual([1, expect.stringContaining("valid citations")]);
+    expect(fallback.stdout).toContain("migration.cog.md:10");
+    expect(fallback.stdout).not.toContain("[M99]");
+  }, 20_000);
+
   test("a run receives this project's evidence first, then other projects', all labeled", async () => {
     const projectA = join(tmp, "project-a");
     const projectB = join(tmp, "project-b");
@@ -277,7 +474,7 @@ describe("memory CLI across runs", () => {
     expect(ran.all).toMatch(/context\.cog\.md sha256:[0-9a-f]{12}: f1, line \d+, d1, c1/);
     expect(ran.all).toMatch(new RegExp(`other\\.cog\\.md \\(from ${projectB.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\) sha256:`));
     const events = await agent.events();
-    const assess = events.find((e) => e.type === "prompt")!.text as string;
+    const assess = events.find((e) => e.type === "prompt" && e.text.includes(MEMORY_HEADING))!.text as string;
     const [doc, memory] = assess.split(MEMORY_HEADING);
     expect(doc).toContain("Drop the `user_name` column");
     expect(memory).toContain("Each group says whether it comes from this project or another one");
@@ -296,7 +493,7 @@ describe("memory CLI across runs", () => {
     expect(plain.code).toBe(0);
     expect(plain.all).not.toContain("memory:");
     const plainEvents = await optOutAgent.events();
-    expect(plainEvents.find((e) => e.type === "prompt")!.text).not.toContain(MEMORY_HEADING);
+    expect(plainEvents.filter((e) => e.type === "prompt").every((e) => !e.text.includes(MEMORY_HEADING))).toBe(true);
     expect(plainEvents.find((e) => e.type === "permission")).toMatchObject({ kind: "edit", outcome: { optionId: "reject" } });
 
     await Bun.write(join(projectA, "readme-task.cog.md"), UNRELATED_TASK);
@@ -304,7 +501,7 @@ describe("memory CLI across runs", () => {
     const unrelated = await cli(["run", "readme-task.cog.md", "--agent", unrelatedAgent.agent], projectA, unrelatedAgent.env, true);
     expect(unrelated.code).toBe(0);
     expect(unrelated.all).toContain("memory: no related evidence from other contexts");
-    expect((await unrelatedAgent.events()).find((e) => e.type === "prompt")!.text).not.toContain(MEMORY_HEADING);
+    expect((await unrelatedAgent.events()).filter((e) => e.type === "prompt").every((e) => !e.text.includes(MEMORY_HEADING))).toBe(true);
 
     // A later conversion in project A also prints recalled evidence, this project's first.
     await Bun.write(join(projectA, "notes2.md"), REF_SOURCE);

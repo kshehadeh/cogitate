@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
 import { Command, CommanderError, InvalidArgumentError, Option } from "commander";
 import {
   AgentError,
+  AgentTimeoutError,
   canonicalize,
   connectAgent,
   convert,
@@ -11,7 +13,6 @@ import {
   jcs,
   parse,
   seal,
-  splitCommand,
   runTask,
   RunAbortedError,
   verify,
@@ -22,22 +23,27 @@ import {
 import type { Diagnostic } from "./types";
 import { VERSION } from "./version";
 import { update } from "./update";
-import { ProgressReporter } from "./progress";
+import { BatchProgressReporter, ProgressReporter, shortTitle } from "./progress";
 import { ago, runSummary, type RunRecord } from "./run/summary";
 import { contextHome, displayPath, ensureDir, entryForContext, recentEntries, storeEntry, writeMeta, type StoreEntry } from "./store";
-import { enabledMemory, indexContext, initMemory, openMemory, projectRoot, recall, renderRecall, revisionsOf, type Recall } from "./memory/memory";
+import { enabledMemory, indexContext, initMemory, openMemory, projectRoot, recall, renderRecall, retrieveForQuestion, revisionsOf, type Recall } from "./memory/memory";
+import { memoryQuestionPrompt, renderMemoryAnswer, renderQuestionEvidence } from "./memory/ask";
 import { renderGraphHtml, snapshotGraph } from "./memory/graph-view";
+import { inventoryFolder, sha256 } from "./memory/folder-input";
+import { analyzeFolder } from "./memory/folder-build";
+import { folderMapHash, publishFolderMap, searchFolderMap, sourceCitation } from "./memory/folder-map";
 
 import { runServer, serverStatus } from "./server/lifecycle";
+import { runMemoryMcp } from "./server/mcp";
+import { activeAgent, AGENT_PRESETS, registryAgents, setAgent } from "./acp/agents";
+import { DiagnosticLog } from "./diagnostics";
 
-const DEFAULT_AGENT = "droid exec --output-format acp";
-// droid exec is read-only by default; task execution needs to edit files and run builds.
-const DEFAULT_RUN_AGENT = "droid exec --output-format acp --auto medium";
 const TICKET_KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/;
+const diagnostic = new DiagnosticLog().write;
 
 interface AgentOptions {
   output?: string;
-  agent: string;
+  agent?: string;
   update?: string;
   fetch?: boolean;
   maxAttempts: number;
@@ -149,18 +155,24 @@ async function planConversion(input: string, options: AgentOptions, log?: (line:
     entry,
   };
 }
-function agentSettings(options: AgentOptions) {
+type AgentConnectionOptions = Pick<AgentOptions, "agent" | "timeout" | "maxAttempts" | "verbose">;
+
+function agentSettings(options: AgentConnectionOptions, run = false) {
   const log = (line: string) => process.stderr.write(`cogitate: ${line}\n`);
+  const { id, command, env } = activeAgent(options.agent, run);
+  diagnostic("agent.selected", { agent: id, executable: basename(command[0]!), timeoutMs: options.timeout * 1000, maxAttempts: options.maxAttempts });
   return {
     maxAttempts: options.maxAttempts,
     timeoutMs: options.timeout * 1000,
     verbose: options.verbose,
     log,
-    command: splitCommand(options.agent),
+    command,
+    env,
   };
 }
 
 async function reportConversion(plan: ConversionPlan, result: ConvertResult): Promise<number> {
+  diagnostic("conversion.result", { ok: result.ok, attempts: result.attempts, problems: result.problems.length, diagnostics: result.diagnostics.length });
   const { out, snapshotPath, writeSnapshot, entry } = plan;
   const display = displayPath(out);
   if (entry) await ensureDir(entry.dir);
@@ -222,14 +234,17 @@ function showMemory(recalled: Recall | null, log: (line: string) => void): void 
     log("memory: no related evidence from other contexts");
     return;
   }
-  process.stdout.write(`\nMemory from other contexts (historical, may be outdated):\n\n${renderRecall(recalled)}\n`);
+  const heading = recalled.items.some((item) => item.location) ? "Memory from indexed sources" : "Memory from other contexts";
+  process.stdout.write(`\n${heading} (historical, may be outdated):\n\n${renderRecall(recalled)}\n`);
 }
 async function runContext(input: string, options: AgentOptions): Promise<number> {
   const settings = agentSettings(options);
   const plan = await planConversion(input, options, settings.log);
   const progress = new ProgressReporter(settings.log);
   const session = await connectAgent({
+    diagnostic,
     command: settings.command,
+    env: settings.env,
     policy: options.allowAll ? "allow-all" : "read-only",
     timeoutMs: settings.timeoutMs,
     log: settings.verbose ? settings.log : undefined,
@@ -287,7 +302,7 @@ const isInformational = (doc: string) => parse(doc).document.meta.kind === "info
 
 async function runRun(input: string, options: AgentOptions): Promise<number> {
   if (input === "-") throw new UsageError("cogitate run answers agent questions on the terminal; pass a file instead of -");
-  const settings = agentSettings(options);
+  const settings = agentSettings(options, true);
   const { log } = settings;
 
   const isContext = input.endsWith(".cog.md") && (await Bun.file(input).exists());
@@ -318,7 +333,9 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
 
   const progress = new ProgressReporter(log);
   const session = await connectAgent({
+    diagnostic,
     command: settings.command,
+    env: settings.env,
     policy: options.allowAll ? "allow-all" : "read-only",
     timeoutMs: settings.timeoutMs,
     log: settings.verbose ? log : undefined,
@@ -354,11 +371,12 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
       project: revision.project,
       path: revision.path,
       hash: revision.hash,
-      items: items.map((i) => i.ref ?? `line ${i.line}`),
+      items: items.map((i) => i.location ? sourceCitation(i.location) : i.ref ?? `line ${i.line}`),
     })) : [];
     if (recalled && memory.length === 0) log("memory: no related evidence from other contexts");
     if (memory.length) {
-      log(`memory: supplying ${recalled!.items.length} item(s) from ${memory.length} other context(s)`);
+      const origin = recalled!.items.some((item) => item.location) ? "indexed source(s)" : "other context(s)";
+      log(`memory: supplying ${recalled!.items.length} item(s) from ${memory.length} ${origin}`);
       for (const m of memory) {
         const origin = m.project === recalled!.project ? "" : ` (from ${displayPath(m.project)})`;
         log(`  ${displayPath(m.path)}${origin} sha256:${m.hash.slice(0, 12)}: ${m.items.join(", ")}`);
@@ -405,15 +423,27 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
         }
         return answers;
       },
-      beforeExecute: () => session.setPolicy(options.readOnly ? "read-only" : "allow-all"),
+      beforeExecute: (_plan, taskType) => session.setPolicy(options.readOnly || taskType !== "Implementation" ? "read-only" : "allow-all"),
       maxAttempts: settings.maxAttempts,
       onPhase: (event) => {
+        diagnostic("run.phase", {
+          phase: event.phase,
+          ...(event.phase === "classified" ? { taskType: event.taskType } : {}),
+          ...(event.phase === "execute" ? { index: event.index, total: event.total } : {}),
+          ...(event.phase === "step" ? { status: event.result.status, verification: event.verification } : {}),
+        });
         if (event.phase === "assess") {
+          stepTitle = "classification";
+          log("classifying task");
+        } else if (event.phase === "classified") {
           stepTitle = "assessment";
-          log("assessing task size");
+          rec.taskType = event.taskType;
+          void save();
+          log(`task type: ${event.taskType}`);
         } else if (event.phase === "planned") {
           rec.plan = event.plan;
           void save();
+          if (event.plan.implementationPlan) process.stdout.write(`\n${event.plan.implementationPlan}\n\n`);
           if (event.plan.size === "small") log(`small task; starting now: ${event.plan.summary}`);
           else {
             log(`large task with ${event.plan.subtasks.length} subtasks: ${event.plan.summary}`);
@@ -433,6 +463,11 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
       },
     });
     rec.problem = result.problem;
+    if (result.deliverable) {
+      const path = recordPath.replace(/\.json$/, ".md");
+      await Bun.write(path, result.deliverable + "\n");
+      rec.deliverablePath = path;
+    }
     rec.status = result.ok ? "completed" : [...result.steps, result.verification].some((s) => s?.status === "blocked") ? "blocked" : "failed";
   } catch (e) {
     if (record) {
@@ -441,7 +476,7 @@ async function runRun(input: string, options: AgentOptions): Promise<number> {
     }
     if (e instanceof RunAbortedError) {
       process.stderr.write(`cogitate: ${e.message}\n`);
-      result = { ok: false, plan: record?.plan ?? null, steps: [], verification: null, problem: e.message };
+      return 1;
     } else throw e;
   } finally {
     if (record) await save();
@@ -491,6 +526,137 @@ async function runMemoryInit(): Promise<number> {
   return 0;
 }
 
+async function runMemoryBuild(folder: string, options: AgentConnectionOptions): Promise<number> {
+  diagnostic("memory.build.start");
+  const root = await realpath(folder).catch(() => null);
+  if (!root || !(await stat(root)).isDirectory()) throw new UsageError(`not a directory: ${folder}`);
+  const store = enabledMemory() ?? (await initMemory()).store;
+  const home = await realpath(contextHome());
+  const project = projectRoot(root);
+  const input = await inventoryFolder(root, home);
+  diagnostic("memory.build.inventory", { mode: input.mode, files: input.files.length, skipped: input.skipped });
+  const inventoryHash = input.hash;
+  input.hash = sha256(JSON.stringify([project, inventoryHash]));
+  const graph = await openMemory(store);
+  let previous;
+  try {
+    previous = folderMapHash(graph, root);
+  } finally {
+    graph.close();
+  }
+  if (previous === input.hash) {
+    diagnostic("memory.build.unchanged");
+    process.stdout.write(`${displayPath(root)}: ${input.mode} unchanged\n`);
+    return 0;
+  }
+  const { command, env, timeoutMs, maxAttempts, log } = agentSettings(options);
+  log(`${input.mode}: ${input.files.length} source file(s) in ${displayPath(root)}${input.skipped ? `; ${input.skipped} unavailable, oversized, or unsupported file(s) skipped` : ""}`);
+  const inline = process.stderr.isTTY && process.env.TERM !== "dumb" ? new BatchProgressReporter() : null;
+  const progress = inline ? null : new ProgressReporter(log);
+  const buildLog = (line: string) => inline ? inline.note(() => log(line)) : log(line);
+  const map = await analyzeFolder(input, async (prompt) => {
+    // Each analysis turn starts with a bounded context, independent of earlier batches.
+    inline?.waiting("starting ACP agent");
+    progress?.start("starting ACP agent");
+    try {
+      const session = await connectAgent({
+        command, env, timeoutMs, policy: "deny-all", log: options.verbose ? buildLog : undefined, diagnostic,
+        onProgress: (event) => progress?.handle(event),
+      });
+      try {
+        inline?.waiting("agent working");
+        let stopReason: string | undefined;
+        const text = await session.prompt(prompt, (reason) => { stopReason = reason; });
+        return { text, stopReason };
+      } finally {
+        await session.close();
+      }
+    } finally {
+      progress?.close();
+    }
+  }, maxAttempts, {
+    batch: (label, number, total) => {
+      if (inline) inline.batch(label, number, total);
+      else log(`${shortTitle(label)} (batch ${number}/${total})`);
+    },
+    log: buildLog,
+    diagnostic,
+  }).finally(() => inline?.close());
+  diagnostic("memory.build.analyzed", { findings: map.findings.length, relationships: map.links.length });
+  if ((await inventoryFolder(root, home)).hash !== inventoryHash || projectRoot(root) !== project) {
+    diagnostic("memory.build.inventory.changed");
+    throw new Error("folder changed during analysis; rerun memory build");
+  }
+  diagnostic("memory.build.publish.start");
+  const writer = await openMemory(store);
+  try {
+    const updated = publishFolderMap(writer, input, map, project, previous);
+    diagnostic("memory.build.published", { updated });
+    const result = updated ? `${map.findings.length} findings, ${map.links.length} relationships` : "unchanged";
+    process.stdout.write(`${displayPath(root)}: ${input.mode} (${result})\n`);
+  } finally {
+    writer.close();
+  }
+  return 0;
+}
+
+async function runMemorySearch(query: string): Promise<number> {
+  const store = enabledMemory();
+  if (!store) throw new UsageError("memory is not enabled; run cogitate memory build <folder>");
+  const project = projectRoot();
+  const graph = await openMemory(store);
+  try {
+    const items = searchFolderMap(graph, project, query).map((hit) => hit.item);
+    process.stdout.write((items.length ? renderRecall({ project, items }) : "No matching findings in this project's folder maps.") + "\n");
+  } finally {
+    graph.close();
+  }
+  return 0;
+}
+
+type MemoryAskOptions = Omit<AgentConnectionOptions, "maxAttempts"> & { allProjects?: boolean; evidence?: boolean };
+
+async function runMemoryAsk(question: string, options: MemoryAskOptions): Promise<number> {
+  question = question.trim();
+  if (!question) throw new UsageError("pass a non-empty question");
+  const store = enabledMemory();
+  if (!store) throw new UsageError("memory is not enabled; run cogitate memory init or memory build <folder>");
+  const project = projectRoot();
+  const graph = await openMemory(store);
+  let items;
+  try {
+    items = retrieveForQuestion(graph, project, question, options.allProjects);
+  } finally {
+    graph.close();
+  }
+  if (!items.length) {
+    const scope = options.allProjects ? "stored memory" : "this project's memory";
+    process.stdout.write(`No matching evidence in ${scope}.\n`);
+    return 0;
+  }
+  if (options.evidence) {
+    process.stdout.write(renderQuestionEvidence(items) + "\n");
+    return 0;
+  }
+
+  const { command, env, timeoutMs, log } = agentSettings({ ...options, maxAttempts: 1 });
+  const session = await connectAgent({ command, env, timeoutMs, policy: "deny-all", log: options.verbose ? log : undefined, diagnostic });
+  try {
+    let finished = false;
+    const reply = await session.prompt(memoryQuestionPrompt(question, items), (reason) => { finished = reason === "end_turn"; });
+    const answer = finished ? renderMemoryAnswer(reply, items) : null;
+    if (!answer) {
+      log("agent did not return a complete answer with valid citations; showing retrieved evidence");
+      process.stdout.write(renderQuestionEvidence(items) + "\n");
+      return 1;
+    }
+    process.stdout.write(answer + "\n");
+    return 0;
+  } finally {
+    await session.close();
+  }
+}
+
 async function runMemoryExplain(file: string): Promise<number> {
   const text = await read(file);
   const store = enabledMemory();
@@ -536,14 +702,18 @@ async function runRecent(options: RecentOptions): Promise<number> {
   return 0;
 }
 
-function addAgentOptions(command: Command, defaultAgent: string): Command {
+function agentOption(): Option {
+  return new Option("--agent <command>", "Override the saved ACP agent with a launch command").env("COGITATE_AGENT");
+}
+
+function addAgentOptions(command: Command): Command {
   return command
     .option("-o, --output <file>", "Output path (default: an input folder in ~/.cogitate or $COGITATE_HOME)")
-    .addOption(new Option("--agent <command>", "ACP agent command").env("COGITATE_AGENT").default(defaultAgent))
+    .addOption(agentOption())
     .option("--update <file.cog.md>", "Update an existing document, keeping ids")
     .option("--fetch", "Have the agent fetch the input reference")
     .option("--max-attempts <n>", "Validation/repair attempts", positiveInteger, 3)
-    .option("--timeout <seconds>", "Per-turn agent timeout", positiveSeconds, 600)
+    .option("--timeout <seconds>", "Timeout for agent startup and each turn", positiveSeconds, 600)
     .option("--allow-all", "Approve all tool calls during context preparation and task assessment")
     .option("--no-memory", "Neither index nor recall memory for this invocation")
     .option("--verbose", "Log agent tool calls and permissions");
@@ -561,7 +731,12 @@ async function main(argv: string[]): Promise<number> {
       outputError: (message, write) => write(`cogitate: ${message}`),
     });
   let activeCommand = program;
-  program.hook("preAction", (_command, actionCommand) => { activeCommand = actionCommand; });
+  program.hook("preAction", (_command, actionCommand) => {
+    activeCommand = actionCommand;
+    const path = [];
+    for (let current: Command | null = actionCommand; current && current !== program; current = current.parent) path.unshift(current.name());
+    diagnostic("cli.command", { command: path.join(" ") });
+  });
 
   program.command("version").description("Print the version")
     .action(() => { process.stdout.write(`cogitate ${VERSION}\n`); });
@@ -569,6 +744,36 @@ async function main(argv: string[]): Promise<number> {
   program.command("update").description("Install the latest GitHub release")
     .option("--check", "Only report whether an update is available")
     .action(async (options: { check?: boolean }) => { await update({ check: options.check }); });
+
+  const agent = program.command("agent").description("Choose the default ACP agent");
+  agent.command("set").description("Save an ACP agent by preset, registry ID, or custom command")
+    .argument("[name]", "Agent preset or ACP Registry ID")
+    .option("--command <command>", "Save a custom ACP launch command")
+    .action(async (name: string | undefined, options: { command?: string }) => {
+      if (!name && options.command === undefined) throw new UsageError("pass an agent name or --command");
+      const selected = await setAgent(name, options.command);
+      process.stdout.write(`Default agent: ${selected.id}\n`);
+      if (process.env.COGITATE_AGENT !== undefined) {
+        process.stderr.write("cogitate: COGITATE_AGENT overrides the saved default; unset it to use this selection\n");
+      }
+    });
+  agent.command("list").description("List agent presets")
+    .option("--registry", "Include agents from the official ACP Registry")
+    .action(async (options: { registry?: boolean }) => {
+      const extra = options.registry ? await registryAgents() : [];
+      const entries = new Map(AGENT_PRESETS.map(({ id, name }) => [id, name]));
+      for (const { id, name } of extra) if (!entries.has(id)) entries.set(id, name);
+      for (const [id, name] of entries) process.stdout.write(`${id}\t${name}\n`);
+    });
+  agent.command("show").description("Show the active agent and launch command")
+    .action(() => {
+      const override = process.env.COGITATE_AGENT;
+      const active = activeAgent(override);
+      const run = activeAgent(override, true);
+      const formatCommand = (argv: string[]) => argv.map((arg) => /\s|^$/.test(arg) ? JSON.stringify(arg) : arg).join(" ");
+      process.stdout.write(`Agent: ${override === undefined ? active.id : "COGITATE_AGENT override"}\nCommand: ${formatCommand(active.command)}\n`);
+      if (active.command.join("\0") !== run.command.join("\0")) process.stdout.write(`Run command: ${formatCommand(run.command)}\n`);
+    });
 
   program.command("parse").description("Print the canonical JSON form")
     .argument("<file>", "Input file, or - for stdin")
@@ -624,7 +829,6 @@ async function main(argv: string[]): Promise<number> {
       .description("Generate a context document from a file, URL, or ticket via an ACP agent")
       .argument("<input>", "File, - for stdin, URL, or ticket key")
       .addHelpText("after", "\nConverting the same input again refreshes its stored context, keeping ids.\nWithout --allow-all, only read/search/fetch/think tool calls are approved."),
-    DEFAULT_AGENT,
   ).action(async (input: string, options: AgentOptions) => {
     if (program.args[0] === "convert") {
       process.stderr.write("cogitate: \"convert\" is now \"context\"; the old name will be removed in a future release\n");
@@ -642,26 +846,48 @@ async function main(argv: string[]): Promise<number> {
       .argument("<input>", "Context file, source file, URL, or ticket key")
       .addHelpText("after", `
 A .cog.md input is used as the context; anything else is generated first.
-Informational contexts stop after preparation. Small tasks start immediately;
-large tasks are split into subtasks, executed in order, then verified.
+Informational contexts stop after preparation. Other tasks are classified as
+Research, Implementation, or Design and verified against that type's rubric.
+Large tasks are split into subtasks and executed in order.
 Requires an interactive terminal for the agent's blocking questions.
 Each run is recorded in the folder's runs/ directory and ends with a summary.
---output, --update, and --fetch only apply when generating context.`),
-    DEFAULT_RUN_AGENT,
-  ).option("--read-only", "Keep read-only approvals during execution (default: approve all tool calls)")
+Research and Design deliverables are saved as Markdown alongside the run record.
+Without a saved agent or override, run uses droid exec --output-format acp --auto medium.
+ --output, --update, and --fetch only apply when generating context.`),
+  ).option("--read-only", "Keep read-only approvals during Implementation execution (Research and Design already do)")
     .action(async (input: string, options: AgentOptions) => { code = await runRun(input, options); });
 
-  const memory = program.command("memory").description("Memory: evidence from other contexts, recalled before a run plans")
+  const memory = program.command("memory").description("Build and recall project knowledge")
     .addHelpText("after", `
-Memory is off until enabled once with memory init; then it applies to every project.
-context and run index each validated context under its project (the Git root, or
-the current directory). Before planning, run recalls items from other contexts that
-share identifiers with the task: this project's first, then other projects', each
+ Memory is off until enabled with memory init or memory build; then it applies to every project.
+ memory build maps a folder; memory search looks up findings in the current project.
+ memory ask answers questions from indexed contexts and folder maps.
+ context and run index each validated context under its project (the Git root, or
+ the current directory). Before planning, run recalls relevant folder map findings and
+ items from other contexts that share identifiers with the task, each
 labeled and shown to the agent as separate evidence. context, and a run that stops at an
 informational context, print the same evidence to the terminal instead. memory graph draws the graph as an
 interactive HTML page. Use --no-memory to skip it.`);
   memory.command("init").description("Enable memory for all projects")
     .action(async () => { code = await runMemoryInit(); });
+  memory.command("build").description("Analyze a folder and publish a searchable implementation or document map")
+    .argument("<folder>", "Local folder to index")
+    .addOption(agentOption())
+    .option("--max-attempts <n>", "Validation attempts per batch", positiveInteger, 3)
+    .option("--timeout <seconds>", "Timeout for agent startup and each turn", positiveSeconds, 600)
+    .option("--verbose", "Log agent tool calls and permissions")
+    .action(async (folder: string, options: AgentConnectionOptions) => { code = await runMemoryBuild(folder, options); });
+  memory.command("search").description("Search this project's folder maps by behavior, symbol, or path")
+    .argument("<query>", "Search terms or question")
+    .action(async (query: string) => { code = await runMemorySearch(query); });
+  memory.command("ask").description("Answer a question using cited evidence from stored memory")
+    .argument("<question>", "Natural-language question")
+    .option("--evidence", "Show ranked evidence without starting an agent")
+    .option("--all-projects", "Include memory from other projects")
+    .addOption(agentOption())
+    .option("--timeout <seconds>", "Timeout for agent startup and the answer turn", positiveSeconds, 600)
+    .option("--verbose", "Log agent tool calls and permissions")
+    .action(async (question: string, options: MemoryAskOptions) => { code = await runMemoryAsk(question, options); });
   memory.command("explain").description("Show what run would recall for a context document")
     .argument("<file.cog.md>", "Context document")
     .action(async (file: string) => { code = await runMemoryExplain(file); });
@@ -671,6 +897,14 @@ interactive HTML page. Use --no-memory to skip it.`);
     .option("--collapse", "Draw only projects and documents, whatever the size")
     .option("-o, --output <file>", "Write here instead of <memory>/graph.html; use - for stdout")
     .action(async (options: { items?: boolean; terms?: boolean; collapse?: boolean; output?: string }) => { code = await runMemoryGraph(options); });
+
+  program.command("mcp").description("Serve project memory tools over MCP on stdin/stdout")
+    .option("--project <directory>", "Project directory (defaults to the current directory)")
+    .action(async ({ project }: { project?: string }) => {
+      const folder = project ?? process.cwd();
+      if (!(await stat(folder).catch(() => null))?.isDirectory()) throw new UsageError(`not a directory: ${folder}`);
+      await runMemoryMcp(projectRoot(folder));
+    });
 
   const server = program.command("server").description("Serve the local memory dashboard and API");
   server.command("run").description("Start the server in the background")
@@ -701,9 +935,14 @@ interactive HTML page. Use --no-memory to skip it.`);
   }
 }
 
+diagnostic("cli.start", { version: VERSION, platform: process.platform, arch: process.arch });
 try {
-  process.exit(await main(process.argv.slice(2)));
+  const code = await main(process.argv.slice(2));
+  diagnostic("cli.exit", { code });
+  process.exit(code);
 } catch (e) {
+  const kind = e instanceof AgentTimeoutError ? "agent_timeout" : e instanceof AgentError ? "agent_error" : "error";
+  diagnostic("cli.exit", { code: 2, kind });
   process.stderr.write(`cogitate: ${e instanceof AgentError || e instanceof Error ? e.message : String(e)}\n`);
   process.exit(2);
 }
